@@ -5,7 +5,7 @@ package.domain = org.magproresto
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,json,ttf
 version = 7.7.0
-requirements = python3,kivy,kivymd,websocket-client,requests,urllib3,openssl,pillow,arabic-reshaper,python-bidi==0.4.2,six,future,android,jnius
+requirements = python3,kivy,kivymd==1.2.0,websocket-client,requests,urllib3,openssl,pillow,arabic-reshaper,python-bidi==0.4.2,six,future,android,jnius
 icon.filename = apk_icon.png
 orientation = portrait
 fullscreen = 0
