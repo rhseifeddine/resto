@@ -514,6 +514,7 @@ class ImageCacheManager:
 
 # ================= 5. CLIENT HTTP / API UNIFIÉ (PIN AUTOMATIQUE & CLASSIFICATION D'ERREURS)==============================
 
+
 class CustomUrlRequest(OriginalUrlRequest):
 
     def __init__(self, url, **kwargs):
@@ -1291,6 +1292,8 @@ class SmartTextField(MDTextField):
 
     def __init__(self, **kwargs):
         kwargs['keyboard_suggestions'] = False
+        kwargs.setdefault('font_name', 'ArabicFont')
+        kwargs.setdefault('font_name_hint_text', 'ArabicFont')
         self._raw_text = str(kwargs.get('text', '') or '')
         self._updating_display = False
         self._cursor_ev = None
@@ -1301,6 +1304,7 @@ class SmartTextField(MDTextField):
         self.font_name_hint_text = 'ArabicFont'
         if self._raw_text:
             self._update_display()
+        Clock.schedule_once(self._sync_hint_position, 0)
 
     def _apply_input_filter(self, substring: str, from_undo: bool = False) -> str:
         flt = getattr(self, 'input_filter', None)
@@ -1339,6 +1343,7 @@ class SmartTextField(MDTextField):
                 self.text = self._raw_text
             finally:
                 self._updating_display = False
+            Clock.schedule_once(self._sync_hint_position, 0)
         else:
             self._update_display()
 
@@ -1374,6 +1379,26 @@ class SmartTextField(MDTextField):
         if self._cursor_ev:
             self._cursor_ev.cancel()
         self._cursor_ev = Clock.schedule_once(self._set_cursor_to_end, 0)
+        Clock.schedule_once(self._sync_hint_position, 0)
+
+    def _sync_hint_position(self, dt=0):
+        if self.text and not self.focus:
+            parent_on_text = getattr(super(), 'on_text', None)
+            if callable(parent_on_text):
+                parent_on_text(self, self.text)
+            set_text_fn = getattr(self, 'set_text', None)
+            if callable(set_text_fn):
+                set_text_fn(self, self.text)
+            set_labels_fn = getattr(self, 'set_objects_labels', None)
+            if callable(set_labels_fn):
+                set_labels_fn()
+
+    def on_size(self, *args):
+        parent_on_size = getattr(super(), 'on_size', None)
+        if callable(parent_on_size):
+            parent_on_size(*args)
+        if self.text:
+            Clock.schedule_once(self._sync_hint_position, 0)
 
     def _set_cursor_to_end(self, dt):
         self._cursor_ev = None
@@ -1399,6 +1424,9 @@ class SmartTextField(MDTextField):
         self.set_raw_value('')
 
     def on_text(self, instance, value):
+        parent_on_text = getattr(super(), 'on_text', None)
+        if callable(parent_on_text):
+            parent_on_text(instance, value)
         if self._updating_display:
             return
         if self.password:
@@ -1912,11 +1940,39 @@ class _SmoothRecycleView(RecycleView):
 
 
 class ProductGridRV(_SmoothRecycleView):
-    pass
+    def on_scroll_y(self, instance, value):
+        if getattr(self, '_restoring_scroll', False):
+            return
+        app = MDApp.get_running_app()
+        if not app:
+            return
+        if (
+            value <= 0.15
+            and not self.loading_lock
+            and not getattr(app, 'is_loading_more_order', False)
+            and len(self.data) >= 16
+        ):
+            if getattr(app, 'order_page_offset', 0) < len(getattr(app, 'order_products_source', [])):
+                self.loading_lock = True
+                app.load_more_order_products()
 
 
 class ManageProductRV(_SmoothRecycleView):
-    pass
+    def on_scroll_y(self, instance, value):
+        if getattr(self, '_restoring_scroll', False):
+            return
+        app = MDApp.get_running_app()
+        if not app:
+            return
+        if (
+            value <= 0.15
+            and not self.loading_lock
+            and not getattr(app, 'is_loading_more_manage', False)
+            and len(self.data) >= 15
+        ):
+            if getattr(app, 'manage_page_offset', 0) < len(getattr(app, 'manage_products_source', [])):
+                self.loading_lock = True
+                app.load_more_manage_products()
 
 
 class TableRecycleView(_SmoothRecycleView):
@@ -1937,6 +1993,7 @@ class CartItemCard(MDCard):
         super().__init__(**kwargs)
         self.item = item
         self.app = app_ref
+        self._is_removing = False
         self.orientation = 'vertical'
         self.padding = [dp(12), dp(12)]
         self.spacing = dp(10)
@@ -2071,7 +2128,6 @@ class CartItemCard(MDCard):
             if self.note_container.opacity == 1
             else None
         )
-        self.note_container.add_widget(self.note_card)
         self.add_widget(self.note_container)
 
         price_row = MDBoxLayout(orientation='horizontal', size_hint_y=None, height=dp(26), spacing=dp(8))
@@ -2131,9 +2187,9 @@ class CartItemCard(MDCard):
         actions_row.add_widget(btn_addons)
         self.add_widget(actions_row)
 
-        self.refresh_card()
+        self.refresh_card(update_totals=False)
 
-    def refresh_card(self):
+    def refresh_card(self, update_totals: bool = True):
         self.name_lbl.text = ar_visual(self.item.get('name', ''))
         raw_note = str(self.item.get('note', '') or '').strip()
         if raw_note:
@@ -2149,9 +2205,9 @@ class CartItemCard(MDCard):
             self.note_container.opacity = 0
             if self.note_card.parent:
                 self.note_container.remove_widget(self.note_card)
-        self.recalculate_price()
+        self.recalculate_price(update_totals=update_totals)
 
-    def recalculate_price(self):
+    def recalculate_price(self, update_totals: bool = True):
         qty = FinancialEngine.to_decimal(self.item.get('qty', 1))
         specials = self.item.get('special_prices') or []
         base_price = FinancialEngine.to_decimal(self.item.get('original_unit_price', self.item.get('price', 0)))
@@ -2179,22 +2235,29 @@ class CartItemCard(MDCard):
         line_total = FinancialEngine.quantize_money(new_unit_price * qty)
         self.unit_price_lbl.text = f'Prix : {FinancialEngine.format_money(new_unit_price)}'
         self.line_total_lbl.text = f'Total : {FinancialEngine.format_money(line_total)}'
-        self.app.update_cart_totals_live()
+        if update_totals:
+            self.app.update_cart_totals_live()
 
     def increase_qty(self, instance):
+        if getattr(self, '_is_removing', False):
+            return
         new_q = FinancialEngine.quantize_qty(FinancialEngine.to_decimal(self.item.get('qty', 1)) + Decimal('1'))
         self.item['qty'] = float(new_q)
         self.lbl_qty.text = FinancialEngine.format_qty(new_q)
         self.recalculate_price()
 
     def decrease_qty(self, instance):
+        if getattr(self, '_is_removing', False):
+            return
         new_q = FinancialEngine.quantize_qty(FinancialEngine.to_decimal(self.item.get('qty', 1)) - Decimal('1'))
         if new_q > 0:
             self.item['qty'] = float(new_q)
             self.lbl_qty.text = FinancialEngine.format_qty(new_q)
             self.recalculate_price()
         else:
-            self.app.remove_from_cart(self.item)
+            self._is_removing = True
+            self.disabled = True
+            Clock.schedule_once(lambda dt: self.app.remove_from_cart(self.item, self), 0)
 
 
 # ================================== 7. APPLICATION PRINCIPALE ======================================
@@ -3132,23 +3195,33 @@ class RestaurantApp(MDApp):
         rv._scroll_gen = getattr(rv, '_scroll_gen', 0) + 1
         gen = rv._scroll_gen
 
+        lm = getattr(rv, 'layout_manager', None)
+        cols = max(1, int(getattr(lm, 'cols', 1) or 1)) if lm else 1
+
+        def _calc_h(n: int) -> float:
+            if not lm:
+                return float(n * dp(88))
+            item_h = float(lm.default_size[1] or dp(88))
+            sp_y = lm.spacing[1] if isinstance(lm.spacing, (list, tuple)) else float(lm.spacing or 0)
+            pad = lm.padding or [0, 0, 0, 0]
+            pad_y = float(pad[1]) + float(pad[3]) if len(pad) >= 4 else 0.0
+            rows = (n + cols - 1) // cols
+            if rows <= 0:
+                return pad_y
+            return pad_y + rows * item_h + max(0, rows - 1) * float(sp_y)
+
         if reset:
             rv._restoring_scroll = True
             rv.data = new_data
             rv.refresh_from_data()
             rv.scroll_y = 1.0
-            lm = getattr(rv, 'layout_manager', None)
 
             def _compute_scrollable_h() -> float:
                 if lm is None or rv.height <= 0:
                     return 0.0
                 c_h = max(float(getattr(lm, 'height', 0) or 0), float(getattr(lm, 'minimum_height', 0) or 0))
                 if c_h <= 0 and new_data:
-                    item_h = float(lm.default_size[1] or dp(88))
-                    sp = float(lm.spacing or 0)
-                    pad = lm.padding or [0, 0, 0, 0]
-                    pad_y = float(pad[1]) + float(pad[3]) if len(pad) >= 4 else 0.0
-                    c_h = pad_y + len(new_data) * item_h + max(0, len(new_data) - 1) * sp
+                    c_h = _calc_h(len(new_data))
                 return max(0.0, c_h - float(rv.height))
 
             def _apply_top(*_):
@@ -3180,11 +3253,49 @@ class RestaurantApp(MDApp):
             rv.loading_lock = False
             return
 
+        old_count = len(rv.data)
+        old_sy = max(0.0, min(1.0, float(rv.scroll_y)))
+        vp_h = max(1.0, float(rv.height))
+        old_h = float(lm.height) if (lm and getattr(lm, 'height', 0) > 0) else _calc_h(old_count)
+        dist_from_top = (1.0 - old_sy) * max(0.0, old_h - vp_h)
+
         rv._restoring_scroll = True
         rv.data.extend(new_data)
+        est_new_h = _calc_h(len(rv.data))
         rv.refresh_from_data()
-        rv._restoring_scroll = False
-        rv.loading_lock = False
+
+        def _apply_exact_scroll(*_):
+            if getattr(rv, '_scroll_gen', 0) != gen:
+                return
+            cur_vp_h = max(1.0, float(rv.height))
+            cur_lm = getattr(rv, 'layout_manager', None)
+            actual_h = float(cur_lm.height) if (cur_lm and getattr(cur_lm, 'height', 0) > old_h) else est_new_h
+            if actual_h <= cur_vp_h:
+                target_sy = 1.0
+                if getattr(rv, 'effect_y', None):
+                    rv.effect_y.min = 0.0
+                    rv.effect_y.max = 0.0
+                    rv.effect_y.value = 0.0
+                    rv.effect_y.velocity = 0.0
+            else:
+                scrollable_h = max(1.0, actual_h - cur_vp_h)
+                clamped_dist = max(0.0, min(scrollable_h, dist_from_top))
+                target_sy = max(0.0, min(1.0, 1.0 - (clamped_dist / scrollable_h)))
+                target_eff = -target_sy * scrollable_h
+                if getattr(rv, 'effect_y', None):
+                    rv.effect_y.min = -scrollable_h
+                    rv.effect_y.max = 0.0
+                    rv.effect_y.value = target_eff
+            rv.scroll_y = target_sy
+
+        def _release_scroll_lock(*_):
+            if getattr(rv, '_scroll_gen', 0) != gen:
+                return
+            rv._restoring_scroll = False
+            rv.loading_lock = False
+
+        Clock.schedule_once(_apply_exact_scroll, 0)
+        Clock.schedule_once(_release_scroll_lock, 0.02)
 
     def build(self):
         Builder.load_string(KV_BUILDER)
@@ -3348,6 +3459,20 @@ class RestaurantApp(MDApp):
         except Exception:
             pass
 
+    def on_pause(self):
+        return True
+
+    def on_resume(self):
+        self.check_server_heartbeat(0)
+        if getattr(self, 'sm', None):
+            if self.sm.current == 'tables':
+                self.fetch_tables(manual=False)
+                self.start_refresh()
+            elif self.sm.current == 'dashboard' and self.is_admin_mode:
+                self.fetch_admin_stats(show_notification=False)
+                self.start_admin_auto_refresh()
+        return True
+
     def on_stop(self):
         self.sync_paused = True
         for ev_attr in ('_heartbeat_event', '_notify_event', '_search_timer', '_manage_search_timer', '_entity_search_event'):
@@ -3446,17 +3571,21 @@ class RestaurantApp(MDApp):
                 self.is_admin_mode = ServerProtocol.is_admin_role(self.current_user_role)
                 if self.username_field:
                     self.username_field.set_raw_value(self.current_user_name)
+                    Clock.schedule_once(self.username_field._sync_hint_position, 0)
                 if self.store.exists('credentials'):
                     creds = self.store.get('credentials')
                     if self.password_field:
                         self.password_field.set_raw_value(creds.get('password', ''))
+                        Clock.schedule_once(self.password_field._sync_hint_position, 0)
                 self._enter_authenticated_home()
             elif self.store.exists('credentials'):
                 creds = self.store.get('credentials')
                 if self.username_field:
                     self.username_field.set_raw_value(creds.get('username', 'ADMIN'))
+                    Clock.schedule_once(self.username_field._sync_hint_position, 0)
                 if self.password_field:
                     self.password_field.set_raw_value(creds.get('password', ''))
+                    Clock.schedule_once(self.password_field._sync_hint_position, 0)
         except Exception:
             pass
 
@@ -4492,7 +4621,7 @@ class RestaurantApp(MDApp):
             md_bg_color=(0.99, 0.97, 0.95, 1),
             line_color=(0.89, 0.80, 0.72, 1),
             line_width=1.1,
-            padding=[dp(14), dp(4), dp(12), dp(4)],
+            padding=[dp(14), dp(8), dp(12), dp(4)],
             spacing=dp(10),
         )
         user_card.add_widget(
@@ -4531,7 +4660,7 @@ class RestaurantApp(MDApp):
             md_bg_color=(0.99, 0.97, 0.95, 1),
             line_color=(0.89, 0.80, 0.72, 1),
             line_width=1.1,
-            padding=[dp(14), dp(4), dp(6), dp(4)],
+            padding=[dp(14), dp(8), dp(6), dp(4)],
             spacing=dp(10),
         )
         pass_card.add_widget(
@@ -4817,125 +4946,6 @@ class RestaurantApp(MDApp):
                 on_confirm=_perform_logout,
             )
 
-    def open_restaurant_selector(self, instance=None):
-        data = self.store.get('servers_config')
-        servers = data.get('list', [])
-        active_index = data.get('active_index', 0)
-        if len(servers) <= 1:
-            return
-
-        content = MDBoxLayout(orientation='vertical', size_hint_y=None, height=min(dp(520), Window.height * 0.78), spacing=dp(10), padding=[0, dp(2), 0, 0])
-
-        def trigger_refresh(x=None):
-            if getattr(self, 'is_refreshing_stores', False):
-                return
-            self.is_refreshing_stores = True
-            if hasattr(self, 'btn_refresh_resto'):
-                self.btn_refresh_resto.disabled = True
-            for idx, lbl in self.store_status_labels.items():
-                lbl.text = 'Vérification...'
-                lbl.theme_text_color = 'Hint'
-                icon = self.store_status_icons.get(idx)
-                if icon:
-                    icon.icon = 'wifi-sync'
-                    icon.text_color = (0.5, 0.5, 0.5, 1)
-            threading.Thread(target=self._check_stores_connection_bg, args=(servers,), daemon=True).start()
-
-        header_tools = MDCard(
-            orientation='horizontal',
-            size_hint=(1, None),
-            height=dp(44),
-            radius=[10],
-            elevation=0,
-            md_bg_color=(0.99, 0.95, 0.91, 1),
-            line_color=(0.90, 0.78, 0.66, 1),
-            line_width=1,
-            padding=[dp(12), 0, dp(6), 0],
-            spacing=dp(8),
-        )
-        header_tools.add_widget(MDLabel(text='Actualiser l’état des serveurs', font_style='Caption', bold=True, theme_text_color='Secondary', pos_hint={'center_y': 0.5}))
-        self.btn_refresh_resto = self._ui_icon_pill(
-            'refresh',
-            (1, 0.92, 0.85, 1),
-            (0.74, 0.20, 0.13, 1),
-            on_release=trigger_refresh,
-            size_dp=34,
-            icon_size='19sp',
-        )
-        header_tools.add_widget(self.btn_refresh_resto)
-        content.add_widget(header_tools)
-
-        scroll = MDScrollView(size_hint_y=1, bar_width=dp(3))
-        list_layout = MDBoxLayout(orientation='vertical', adaptive_height=True, spacing=dp(8), padding=[dp(2), dp(2), dp(2), dp(4)])
-        self.store_status_icons = {}
-        self.store_status_labels = {}
-        self.store_online_flags = {}
-
-        indexed_servers = sorted(enumerate(servers), key=lambda item: str(item[1].get('name', '')).lower())
-        for original_idx, srv in indexed_servers:
-            is_active = original_idx == active_index
-            card = MDCard(
-                orientation='horizontal',
-                padding=[dp(12), dp(8)],
-                spacing=dp(12),
-                size_hint_y=None,
-                height=dp(66),
-                radius=[12],
-                elevation=0,
-                md_bg_color=(1, 0.94, 0.89, 1) if is_active else (0.98, 0.98, 0.99, 1),
-                line_color=(0.74, 0.20, 0.13, 0.6) if is_active else (0.88, 0.90, 0.94, 1),
-                line_width=1.3 if is_active else 1,
-                ripple_behavior=True,
-                on_release=lambda x, idx=original_idx: self._on_store_selected(idx),
-            )
-            pill = self._ui_icon_pill('wifi-sync', (0.92, 0.94, 0.97, 1), (0.5, 0.5, 0.5, 1), size_dp=40, radius=11, icon_size='22sp')
-            self.store_status_icons[original_idx] = pill._ico
-            self.store_online_flags[original_idx] = False
-            card.add_widget(pill)
-
-            txt_box = MDBoxLayout(orientation='vertical', pos_hint={'center_y': 0.5}, spacing=dp(2))
-            txt_box.add_widget(MDLabel(text=self.fix_text(srv.get('name', 'Inconnu')), bold=True, font_style='Subtitle2', theme_text_color='Primary', font_name='ArabicFont'))
-            lbl_status = MDLabel(text='Vérification...', font_style='Caption', theme_text_color='Hint')
-            self.store_status_labels[original_idx] = lbl_status
-            txt_box.add_widget(lbl_status)
-            card.add_widget(txt_box)
-
-            if is_active:
-                card.add_widget(MDIcon(icon='check-circle', theme_text_color='Custom', text_color=(0.74, 0.20, 0.13, 1), font_size='22sp', size_hint=(None, None), size=(dp(24), dp(24)), pos_hint={'center_y': 0.5}))
-            list_layout.add_widget(card)
-
-        scroll.add_widget(list_layout)
-        content.add_widget(scroll)
-        content.add_widget(self._ui_card_btn('ANNULER', (0.92, 0.93, 0.95, 1), text_color=(0.35, 0.35, 0.4, 1), height=46, on_release=lambda x: self.dialog_select_resto.dismiss()))
-
-        self.dialog_select_resto = MDDialog(
-            title='Choisir un restaurant',
-            type='custom',
-            content_cls=content,
-            radius=[18, 18, 18, 18],
-            buttons=[],
-            size_hint=(0.94, None),
-        )
-        self._fit_dialog(self.dialog_select_resto)
-        self.dialog_select_resto.open()
-        trigger_refresh()
-
-    def _check_stores_connection_bg(self, servers):
-        self.total_stores_to_check = len(servers)
-        self.verified_stores_count = 0
-        for index, srv in enumerate(servers):
-            threading.Thread(target=self._fast_ping_thread, args=(index, srv), daemon=True).start()
-
-        def _force_unlock(dt):
-            self.is_refreshing_stores = False
-            if hasattr(self, 'btn_refresh_resto'):
-                self.btn_refresh_resto.disabled = False
-            for idx, lbl in getattr(self, 'store_status_labels', {}).items():
-                if lbl.text == 'Vérification...':
-                    self._update_store_status_ui(idx, False)
-
-        self.force_unlock_event = Clock.schedule_once(_force_unlock, 3.5)
-
     def _fast_ping_thread(self, index: int, srv: dict):
         urls = ApiClient.candidate_urls(srv.get('local_ip', ''), srv.get('ext_ip', ''), '/api/ping')
         headers = ApiClient.build_headers(pin=srv.get('pin', ''), extra={'Connection': 'close'})
@@ -5173,6 +5183,151 @@ class RestaurantApp(MDApp):
         self._fit_dialog(self.dialog)
         self.dialog.open()
 
+    def open_restaurant_selector(self, instance=None):
+        data = self.store.get('servers_config')
+        servers = data.get('list', [])
+        active_index = data.get('active_index', 0)
+        if len(servers) <= 1:
+            return
+
+        content = MDBoxLayout(orientation='vertical', size_hint_y=None, height=min(dp(620), Window.height * 0.86), spacing=dp(8), padding=[0, dp(2), 0, 0])
+
+        def trigger_refresh(x=None):
+            if getattr(self, 'is_refreshing_stores', False):
+                return
+            self.is_refreshing_stores = True
+            if hasattr(self, 'btn_refresh_resto'):
+                self.btn_refresh_resto.disabled = True
+            for idx, lbl in self.store_status_labels.items():
+                lbl.text = 'Vérif...'
+                lbl.theme_text_color = 'Hint'
+                icon = self.store_status_icons.get(idx)
+                if icon:
+                    icon.icon = 'wifi-sync'
+                    icon.text_color = (0.5, 0.5, 0.5, 1)
+            threading.Thread(target=self._check_stores_connection_bg, args=(servers,), daemon=True).start()
+
+        header_tools = MDCard(
+            orientation='horizontal',
+            size_hint=(1, None),
+            height=dp(40),
+            radius=[11],
+            elevation=0,
+            md_bg_color=(0.99, 0.95, 0.91, 1),
+            line_color=(0.90, 0.78, 0.66, 1),
+            line_width=1,
+            padding=[dp(12), 0, dp(5), 0],
+            spacing=dp(8),
+        )
+        header_tools.add_widget(MDLabel(text='Actualiser l’état des serveurs', font_style='Caption', bold=True, theme_text_color='Secondary', pos_hint={'center_y': 0.5}))
+        self.btn_refresh_resto = self._ui_icon_pill(
+            'refresh',
+            (1, 0.92, 0.85, 1),
+            (0.74, 0.20, 0.13, 1),
+            on_release=trigger_refresh,
+            size_dp=32,
+            radius=9,
+            icon_size='18sp',
+        )
+        header_tools.add_widget(self.btn_refresh_resto)
+        content.add_widget(header_tools)
+
+        scroll = MDScrollView(size_hint_y=1, bar_width=dp(3))
+        list_layout = MDBoxLayout(orientation='vertical', adaptive_height=True, spacing=dp(7), padding=[dp(2), dp(2), dp(2), dp(4)])
+        self.store_status_icons = {}
+        self.store_status_labels = {}
+        self.store_online_flags = {}
+
+        indexed_servers = sorted(enumerate(servers), key=lambda item: str(item[1].get('name', '')).lower())
+        for original_idx, srv in indexed_servers:
+            is_active = original_idx == active_index
+            card = MDCard(
+                orientation='horizontal',
+                padding=[dp(12), 0, dp(12), 0],
+                spacing=dp(10),
+                size_hint_y=None,
+                height=dp(54),
+                radius=[12],
+                elevation=0,
+                md_bg_color=(1, 0.94, 0.89, 1) if is_active else (0.985, 0.99, 1, 1),
+                line_color=(0.74, 0.20, 0.13, 0.6) if is_active else (0.87, 0.89, 0.94, 1),
+                line_width=1.3 if is_active else 1,
+                ripple_behavior=True,
+                on_release=lambda x, idx=original_idx: self._on_store_selected(idx),
+            )
+            pill = self._ui_icon_pill('wifi-sync', (0.92, 0.94, 0.97, 1), (0.5, 0.5, 0.5, 1), size_dp=34, radius=10, icon_size='19sp')
+            self.store_status_icons[original_idx] = pill._ico
+            self.store_online_flags[original_idx] = False
+            card.add_widget(pill)
+
+            card.add_widget(
+                MDLabel(
+                    text=self.fix_text(srv.get('name', 'Inconnu')),
+                    bold=True,
+                    font_style='Subtitle2',
+                    font_size='14.5sp',
+                    theme_text_color='Primary',
+                    font_name='ArabicFont',
+                    size_hint_x=1,
+                    max_lines=1,
+                    shorten=True,
+                    shorten_from='right',
+                    valign='middle',
+                    pos_hint={'center_y': 0.5},
+                )
+            )
+            lbl_status = MDLabel(
+                text='Vérif...',
+                font_style='Caption',
+                font_size='12sp',
+                bold=True,
+                theme_text_color='Hint',
+                halign='right',
+                valign='middle',
+                size_hint_x=None,
+                width=dp(74),
+                max_lines=1,
+                pos_hint={'center_y': 0.5},
+            )
+            self.store_status_labels[original_idx] = lbl_status
+            card.add_widget(lbl_status)
+
+            if is_active:
+                card.add_widget(MDIcon(icon='check-circle', theme_text_color='Custom', text_color=(0.74, 0.20, 0.13, 1), font_size='20sp', size_hint=(None, None), size=(dp(22), dp(22)), pos_hint={'center_y': 0.5}))
+            list_layout.add_widget(card)
+
+        scroll.add_widget(list_layout)
+        content.add_widget(scroll)
+        content.add_widget(self._ui_card_btn('ANNULER', (0.92, 0.93, 0.95, 1), text_color=(0.35, 0.35, 0.4, 1), height=44, on_release=lambda x: self.dialog_select_resto.dismiss()))
+
+        self.dialog_select_resto = MDDialog(
+            title='Choisir un restaurant',
+            type='custom',
+            content_cls=content,
+            radius=[18, 18, 18, 18],
+            buttons=[],
+            size_hint=(0.95, None),
+        )
+        self._fit_dialog(self.dialog_select_resto, top_pad=14, side_pad=12, bottom_pad=12, spacer_top=4)
+        self.dialog_select_resto.open()
+        trigger_refresh()
+
+    def _check_stores_connection_bg(self, servers):
+        self.total_stores_to_check = len(servers)
+        self.verified_stores_count = 0
+        for index, srv in enumerate(servers):
+            threading.Thread(target=self._fast_ping_thread, args=(index, srv), daemon=True).start()
+
+        def _force_unlock(dt):
+            self.is_refreshing_stores = False
+            if hasattr(self, 'btn_refresh_resto'):
+                self.btn_refresh_resto.disabled = False
+            for idx, lbl in getattr(self, 'store_status_labels', {}).items():
+                if lbl.text in ('Vérif...', 'Vérification...'):
+                    self._update_store_status_ui(idx, False)
+
+        self.force_unlock_event = Clock.schedule_once(_force_unlock, 3.5)
+
     def open_restaurants_manager(self):
         if getattr(self, 'dialog_restaurants', None):
             self.dialog_restaurants.dismiss()
@@ -5182,16 +5337,16 @@ class RestaurantApp(MDApp):
 
         content = MDBoxLayout(
             orientation='vertical',
-            spacing=dp(10),
+            spacing=dp(8),
             size_hint_y=None,
-            height=min(dp(540), Window.height * 0.78),
+            height=min(dp(640), Window.height * 0.86),
             padding=[0, dp(2), 0, 0],
         )
         scroll = MDScrollView(size_hint_y=1, bar_width=dp(3))
         stores_layout = MDBoxLayout(
             orientation='vertical',
             adaptive_height=True,
-            spacing=dp(8),
+            spacing=dp(7),
             padding=[dp(2), dp(2), dp(2), dp(4)],
         )
 
@@ -5211,30 +5366,55 @@ class RestaurantApp(MDApp):
             card = MDCard(
                 orientation='horizontal',
                 size_hint_y=None,
-                height=dp(68),
-                padding=[dp(10), dp(6), dp(8), dp(6)],
-                spacing=dp(10),
+                height=dp(54),
+                padding=[dp(10), 0, dp(8), 0],
+                spacing=dp(9),
                 radius=[12],
-                md_bg_color=(0.90, 0.97, 0.92, 1) if is_active else (0.98, 0.98, 0.99, 1),
-                line_color=(0.04, 0.62, 0.25, 0.5) if is_active else (0.88, 0.90, 0.94, 1),
+                md_bg_color=(0.90, 0.97, 0.92, 1) if is_active else (0.985, 0.99, 1, 1),
+                line_color=(0.04, 0.62, 0.25, 0.5) if is_active else (0.87, 0.89, 0.94, 1),
                 line_width=1.2 if is_active else 1,
                 elevation=0,
                 ripple_behavior=True,
                 on_release=lambda x, idx=original_idx: _select_resto(idx),
             )
-            pill = self._ui_icon_pill('wifi-sync', (0.92, 0.94, 0.97, 1), (0.5, 0.5, 0.5, 1), size_dp=38, radius=10, icon_size='20sp')
+            pill = self._ui_icon_pill('wifi-sync', (0.92, 0.94, 0.97, 1), (0.5, 0.5, 0.5, 1), size_dp=34, radius=10, icon_size='19sp')
             self.mgr_status_icons[original_idx] = pill._ico
             card.add_widget(pill)
 
-            info_col = MDBoxLayout(orientation='vertical', pos_hint={'center_y': 0.5}, spacing=dp(2))
-            info_col.add_widget(MDLabel(text=self.fix_text(srv.get('name', 'Restaurant')), bold=True, font_style='Subtitle2', theme_text_color='Primary', font_name='ArabicFont', shorten=True))
-            lbl_stat = MDLabel(text='Vérification...', font_style='Caption', theme_text_color='Hint')
+            card.add_widget(
+                MDLabel(
+                    text=self.fix_text(srv.get('name', 'Restaurant')),
+                    bold=True,
+                    font_style='Subtitle2',
+                    font_size='14.5sp',
+                    theme_text_color='Primary',
+                    font_name='ArabicFont',
+                    size_hint_x=1,
+                    max_lines=1,
+                    shorten=True,
+                    shorten_from='right',
+                    valign='middle',
+                    pos_hint={'center_y': 0.5},
+                )
+            )
+            lbl_stat = MDLabel(
+                text='Vérif...',
+                font_style='Caption',
+                font_size='12sp',
+                bold=True,
+                theme_text_color='Hint',
+                halign='right',
+                valign='middle',
+                size_hint_x=None,
+                width=dp(68),
+                max_lines=1,
+                pos_hint={'center_y': 0.5},
+            )
             self.mgr_status_labels[original_idx] = lbl_stat
-            info_col.add_widget(lbl_stat)
-            card.add_widget(info_col)
+            card.add_widget(lbl_stat)
 
             if is_active:
-                card.add_widget(MDIcon(icon='check-circle', theme_text_color='Custom', text_color=(0.04, 0.62, 0.25, 1), font_size='22sp', size_hint=(None, None), size=(dp(24), dp(24)), pos_hint={'center_y': 0.5}))
+                card.add_widget(MDIcon(icon='check-circle', theme_text_color='Custom', text_color=(0.04, 0.62, 0.25, 1), font_size='20sp', size_hint=(None, None), size=(dp(22), dp(22)), pos_hint={'center_y': 0.5}))
 
             card.add_widget(
                 self._ui_icon_pill(
@@ -5242,9 +5422,9 @@ class RestaurantApp(MDApp):
                     (0.90, 0.95, 1, 1),
                     (0.09, 0.44, 0.84, 1),
                     on_release=lambda x, idx=original_idx: [self.dialog_restaurants.dismiss(), self.open_edit_server_dialog(idx)],
-                    size_dp=36,
+                    size_dp=34,
                     radius=10,
-                    icon_size='19sp',
+                    icon_size='18sp',
                 )
             )
             stores_layout.add_widget(card)
@@ -5256,14 +5436,14 @@ class RestaurantApp(MDApp):
                 'Ajouter un restaurant',
                 (0.09, 0.44, 0.84, 1),
                 icon='plus-circle-outline',
-                height=48,
+                height=44,
                 elevation=1,
                 on_release=lambda x: [self.dialog_restaurants.dismiss(), self.open_edit_server_dialog(None)],
             )
         )
-        btns = MDBoxLayout(orientation='horizontal', spacing=dp(10), size_hint=(1, None), height=dp(44))
-        btns.add_widget(self._ui_card_btn('RETOUR', (0.92, 0.93, 0.95, 1), text_color=(0.09, 0.44, 0.84, 1), size_hint_x=0.5, height=44, on_release=lambda x: [self.dialog_restaurants.dismiss(), self.open_ip_settings()]))
-        btns.add_widget(self._ui_card_btn('FERMER', (0.92, 0.93, 0.95, 1), text_color=(0.35, 0.35, 0.4, 1), size_hint_x=0.5, height=44, on_release=lambda x: self.dialog_restaurants.dismiss()))
+        btns = MDBoxLayout(orientation='horizontal', spacing=dp(10), size_hint=(1, None), height=dp(42))
+        btns.add_widget(self._ui_card_btn('RETOUR', (0.92, 0.93, 0.95, 1), text_color=(0.09, 0.44, 0.84, 1), size_hint_x=0.5, height=42, on_release=lambda x: [self.dialog_restaurants.dismiss(), self.open_ip_settings()]))
+        btns.add_widget(self._ui_card_btn('FERMER', (0.92, 0.93, 0.95, 1), text_color=(0.35, 0.35, 0.4, 1), size_hint_x=0.5, height=42, on_release=lambda x: self.dialog_restaurants.dismiss()))
         content.add_widget(btns)
 
         self.dialog_restaurants = MDDialog(
@@ -5272,9 +5452,9 @@ class RestaurantApp(MDApp):
             content_cls=content,
             radius=[18, 18, 18, 18],
             buttons=[],
-            size_hint=(0.94, None),
+            size_hint=(0.95, None),
         )
-        self._fit_dialog(self.dialog_restaurants)
+        self._fit_dialog(self.dialog_restaurants, top_pad=14, side_pad=12, bottom_pad=12, spacer_top=4)
         self.dialog_restaurants.open()
 
         def _ping_one(idx: int, srv: dict):
@@ -5495,7 +5675,7 @@ class RestaurantApp(MDApp):
 
     def _build_dashboard_screen(self):
         screen = MDScreen(name='dashboard')
-        screen.md_bg_color = (0.95, 0.96, 0.98, 1)
+        screen.md_bg_color = (0.91, 0.94, 0.98, 1)
         layout = MDBoxLayout(orientation='vertical')
 
         self.dash_toolbar = MDCard(
@@ -5504,7 +5684,7 @@ class RestaurantApp(MDApp):
             height=dp(106),
             radius=[0, 0, 20, 20],
             elevation=3,
-            md_bg_color=(0.09, 0.44, 0.84, 1),
+            md_bg_color=(0.05, 0.32, 0.76, 1),
             padding=[dp(12), dp(8), dp(12), dp(10)],
             spacing=dp(8),
         )
@@ -5549,8 +5729,8 @@ class RestaurantApp(MDApp):
             height=dp(38),
             radius=[12],
             elevation=0,
-            md_bg_color=(1, 1, 1, 0.08),
-            line_color=(1, 1, 1, 0.16),
+            md_bg_color=(1, 1, 1, 0.07),
+            line_color=(1, 1, 1, 0.15),
             line_width=1,
             padding=[dp(10), 0, dp(10), 0],
             spacing=dp(8),
@@ -5612,19 +5792,17 @@ class RestaurantApp(MDApp):
         layout.add_widget(self.dash_toolbar)
         scroll = MDScrollView()
         self.main_dash_content = MDBoxLayout(orientation='vertical', adaptive_height=True, spacing=dp(16), padding=dp(14))
-        self.buttons_container = MDBoxLayout(orientation='vertical', adaptive_height=True, spacing=dp(12))
+        self.buttons_container = MDBoxLayout(orientation='vertical', adaptive_height=True, spacing=dp(16))
         self.main_dash_content.add_widget(self.buttons_container)
 
         self.stats_card_container = MDCard(
             orientation='vertical',
             size_hint_y=None,
             adaptive_height=True,
-            padding=dp(14),
+            padding=dp(15),
             radius=[20],
-            elevation=1,
-            md_bg_color=(1, 1, 1, 1),
-            line_color=(0.88, 0.90, 0.94, 1),
-            line_width=1,
+            elevation=2,
+            md_bg_color=(0.95, 0.94, 0.99, 1),
         )
         self.main_dash_content.add_widget(self.stats_card_container)
         scroll.add_widget(self.main_dash_content)
@@ -5650,17 +5828,42 @@ class RestaurantApp(MDApp):
         badge = self._ui_icon_pill(icon, (1, 1, 1, 0.85), icon_color, size_dp=50, radius=25, icon_size='30sp')
         badge.pos_hint = {'center_x': 0.5}
         card.add_widget(badge)
-        card.add_widget(
-            self._ui_wrap_label(
-                text,
-                font_style='Caption',
-                halign='center',
-                bold=True,
-                theme_color='Custom',
-                text_color=(0.15, 0.17, 0.22, 1),
-                min_h=18,
-            )
+        lbl = MDLabel(
+            text=text,
+            halign='center',
+            valign='middle',
+            bold=True,
+            font_size='12.5sp',
+            theme_text_color='Custom',
+            text_color=(0.15, 0.17, 0.22, 1),
+            size_hint=(1, None),
+            height=dp(26),
+            max_lines=1,
+            shorten=False,
         )
+
+        def _fit_dash_label(*_):
+            if card.width <= 0:
+                return
+            max_w = max(dp(20), card.width - dp(16))
+            cur_sp = 12.5
+            min_sp = 9.5
+            lbl.shorten = False
+            lbl.text_size = (None, None)
+            lbl.font_size = f'{cur_sp}sp'
+            lbl.texture_update()
+            while lbl.texture_size[0] > max_w and cur_sp > min_sp:
+                cur_sp = max(min_sp, cur_sp - 0.5)
+                lbl.font_size = f'{cur_sp}sp'
+                lbl.texture_update()
+            lbl.text_size = (max_w, dp(26))
+            if lbl.texture_size[0] > max_w:
+                lbl.shorten = True
+                lbl.shorten_from = 'right'
+
+        card.bind(width=_fit_dash_label)
+        Clock.schedule_once(_fit_dash_label, 0)
+        card.add_widget(lbl)
         return card
 
     def update_dashboard_layout(self):
@@ -5680,26 +5883,49 @@ class RestaurantApp(MDApp):
             c_fo = ((0.96, 0.93, 0.90, 1), (0.58, 0.38, 0.2, 1))
             c_de = ((0.99, 0.88, 0.88, 1), (0.8, 0.05, 0.05, 1))
 
+            ops_card = MDCard(
+                orientation='vertical',
+                padding=[dp(12), dp(12)],
+                spacing=dp(10),
+                radius=[20],
+                md_bg_color=(0.99, 0.995, 1.0, 1),
+                line_color=(0.78, 0.86, 0.96, 1),
+                line_width=1.1,
+                elevation=2,
+                size_hint_y=None,
+                adaptive_height=True,
+            )
+
             grid = MDGridLayout(cols=2, spacing=dp(10), adaptive_height=True)
             grid.add_widget(self._create_dash_btn('database-edit', 'PRODUITS', c_pr[0], c_pr[1], lambda x: self.open_manage_products_screen()))
             grid.add_widget(self._create_dash_btn('book-open-page-variant', 'MENU', c_mn[0], c_mn[1], self.open_menu_browser))
             grid.add_widget(self._create_dash_btn('account-group', 'CLIENTS', c_cl[0], c_cl[1], lambda x: self.open_entity_manager('account')))
             grid.add_widget(self._create_dash_btn('truck-delivery', 'FOURNISSEURS', c_fo[0], c_fo[1], lambda x: self.open_entity_manager('supplier')))
-            self.buttons_container.add_widget(grid)
-            self.buttons_container.add_widget(self._create_dash_btn('cash-minus', 'DÉPENSES / CHARGES', c_de[0], c_de[1], lambda x: self.open_add_expense_dialog()))
+            ops_card.add_widget(grid)
+            ops_card.add_widget(self._create_dash_btn('cash-minus', 'DÉPENSES / CHARGES', c_de[0], c_de[1], lambda x: self.open_add_expense_dialog()))
+
+            self.buttons_container.add_widget(ops_card)
 
             self.stats_card_container.clear_widgets()
-            self.stats_card_container.spacing = dp(12)
+            self.stats_card_container.md_bg_color = (0.95, 0.94, 0.99, 1)
+            self.stats_card_container.elevation = 2
+            self.stats_card_container.line_color = (0.80, 0.78, 0.93, 1)
+            self.stats_card_container.line_width = 1.2
+            self.stats_card_container.radius = [20]
+            self.stats_card_container.size_hint_y = None
+            self.stats_card_container.adaptive_height = True
+            self.stats_card_container.padding = dp(14)
+            self.stats_card_container.spacing = dp(11)
 
             header_box = MDBoxLayout(orientation='vertical', size_hint_y=None, adaptive_height=True, spacing=dp(10))
             title_row = MDBoxLayout(orientation='horizontal', size_hint_y=None, adaptive_height=True, spacing=dp(8))
             title_row.add_widget(
                 self._ui_icon_pill(
                     'chart-areaspline',
-                    (0.90, 0.95, 1, 1),
-                    (0.09, 0.44, 0.84, 1),
-                    size_dp=32,
-                    radius=10,
+                    (0.36, 0.24, 0.76, 1),
+                    (1, 1, 1, 1),
+                    size_dp=34,
+                    radius=11,
                     icon_size='19sp',
                 )
             )
@@ -5708,7 +5934,8 @@ class RestaurantApp(MDApp):
                 font_style='Subtitle1',
                 halign='left',
                 bold=True,
-                theme_color='Primary',
+                theme_color='Custom',
+                text_color=(0.14, 0.12, 0.30, 1),
                 min_h=24,
             )
             self.lbl_dashboard_date.font_size = '16sp'
@@ -5721,64 +5948,129 @@ class RestaurantApp(MDApp):
                 on_calendar=self.open_admin_stats_date_picker,
                 include_all_time=True,
             )
+            tabs_container.md_bg_color = (1, 1, 1, 0.92)
+            tabs_container.line_color = (0.82, 0.80, 0.93, 1)
             header_box.add_widget(tabs_container)
             self.stats_card_container.add_widget(header_box)
 
+            def _make_pdf_pill(box_dp: float = 30, icon_sp: str = '19sp', radius_dp: float = 9):
+                pill = MDCard(
+                    size_hint=(None, None),
+                    size=(dp(box_dp), dp(box_dp)),
+                    radius=[dp(radius_dp)],
+                    elevation=1,
+                    md_bg_color=(1, 0.94, 0.94, 1),
+                    line_color=(0.90, 0.66, 0.66, 1),
+                    line_width=1,
+                    pos_hint={'center_y': 0.5},
+                )
+                fl = MDFloatLayout()
+                fl.add_widget(
+                    MDIcon(
+                        icon='file-pdf-box',
+                        theme_text_color='Custom',
+                        text_color=(0.82, 0.14, 0.14, 1),
+                        font_size=icon_sp,
+                        size_hint=(None, None),
+                        size=(dp(box_dp * 0.72), dp(box_dp * 0.72)),
+                        halign='center',
+                        valign='middle',
+                        pos_hint={'center_x': 0.5, 'center_y': 0.5},
+                    )
+                )
+                pill.add_widget(fl)
+                return pill
+
             hero_caisse = MDCard(
-                orientation='horizontal',
-                padding=[dp(14), dp(12)],
-                spacing=dp(12),
+                orientation='vertical',
+                padding=[dp(12), dp(9)],
+                spacing=dp(4),
                 radius=[16],
-                md_bg_color=(0.90, 0.98, 0.92, 1),
-                line_color=(0.04, 0.58, 0.22, 0.30),
-                line_width=1.1,
+                md_bg_color=(0.88, 0.98, 0.91, 1),
+                line_color=(0.04, 0.58, 0.22, 0.36),
+                line_width=1.2,
                 elevation=0,
                 size_hint_y=None,
                 adaptive_height=True,
                 ripple_behavior=True,
                 on_release=lambda x: self.download_report_mobile('net_caisse'),
             )
-            hero_caisse.add_widget(self._ui_icon_pill('cash-multiple', (1, 1, 1, 0.95), (0.04, 0.58, 0.22, 1), size_dp=48, radius=24, icon_size='26sp'))
-            hero_txt = MDBoxLayout(orientation='vertical', size_hint_x=1, adaptive_height=True, pos_hint={'center_y': 0.5}, spacing=dp(3))
-            hero_txt.add_widget(
-                self._ui_wrap_label(
-                    'TOTAL EN CAISSE',
-                    font_style='Caption',
+
+            hero_top = MDBoxLayout(orientation='horizontal', size_hint_y=None, height=dp(32), spacing=dp(8))
+            hero_top.add_widget(self._ui_icon_pill('cash-multiple', (1, 1, 1, 0.96), (0.04, 0.58, 0.22, 1), size_dp=30, radius=15, icon_size='18sp'))
+            hero_top.add_widget(
+                MDLabel(
+                    text='TOTAL EN CAISSE',
+                    font_size='13.5sp',
                     bold=True,
-                    theme_color='Custom',
-                    text_color=(0.04, 0.45, 0.18, 1),
-                    min_h=16,
+                    theme_text_color='Custom',
+                    text_color=(0.04, 0.44, 0.17, 1),
+                    valign='middle',
+                    pos_hint={'center_y': 0.5},
                 )
             )
-            hero_sub = self._ui_wrap_label(
-                'Ventes payées + Versements - Dépenses',
-                font_style='Caption',
-                theme_color='Secondary',
-                min_h=16,
-            )
-            hero_sub.font_size = '11sp'
-            hero_txt.add_widget(hero_sub)
+            hero_top.add_widget(_make_pdf_pill(box_dp=32, icon_sp='20sp', radius_dp=9))
+            hero_caisse.add_widget(hero_top)
+
             self.lbl_caisse = MDLabel(
                 text='0,00 DA',
                 font_style='H5',
+                font_size='24sp',
                 bold=True,
+                halign='center',
+                valign='middle',
                 theme_text_color='Custom',
-                text_color=(0.04, 0.52, 0.20, 1),
-                adaptive_height=True,
+                text_color=(0.03, 0.50, 0.18, 1),
+                size_hint_y=None,
+                height=dp(32),
+                max_lines=1,
             )
-            hero_txt.add_widget(self.lbl_caisse)
-            hero_caisse.add_widget(hero_txt)
-            hero_caisse.add_widget(
-                self._ui_icon_pill(
-                    'file-pdf-box',
-                    (1, 0.92, 0.92, 1),
-                    (0.82, 0.14, 0.14, 1),
-                    size_dp=36,
-                    radius=10,
-                    icon_size='22sp',
-                    border_color=(0.94, 0.76, 0.76, 1),
-                )
+            hero_caisse.add_widget(self.lbl_caisse)
+
+            hero_sub_pill = MDCard(
+                orientation='horizontal',
+                size_hint=(1, None),
+                height=dp(22),
+                radius=[7],
+                elevation=0,
+                md_bg_color=(1, 1, 1, 0.68),
+                line_color=(0.04, 0.58, 0.22, 0.16),
+                line_width=1,
+                padding=[dp(8), 0],
             )
+            hero_sub = MDLabel(
+                text='Ventes payées + Versements - Dépenses',
+                font_size='11sp',
+                bold=True,
+                halign='center',
+                valign='middle',
+                theme_text_color='Custom',
+                text_color=(0.14, 0.38, 0.22, 1),
+                max_lines=1,
+                shorten=False,
+            )
+
+            def _fit_hero_sub(*_):
+                if hero_sub_pill.width <= 0:
+                    return
+                mw = max(dp(40), hero_sub_pill.width - dp(16))
+                sp = 11.0
+                hero_sub.shorten = False
+                hero_sub.text_size = (None, None)
+                hero_sub.font_size = f'{sp}sp'
+                hero_sub.texture_update()
+                while hero_sub.texture_size[0] > mw and sp > 8.5:
+                    sp = max(8.5, sp - 0.5)
+                    hero_sub.font_size = f'{sp}sp'
+                    hero_sub.texture_update()
+                hero_sub.text_size = (mw, None)
+                if hero_sub.texture_size[0] > mw:
+                    hero_sub.shorten = True
+
+            hero_sub_pill.bind(width=_fit_hero_sub)
+            Clock.schedule_once(_fit_hero_sub, 0)
+            hero_sub_pill.add_widget(hero_sub)
+            hero_caisse.add_widget(hero_sub_pill)
             self.stats_card_container.add_widget(hero_caisse)
 
             stats_grid = MDGridLayout(cols=2, spacing=dp(10), adaptive_height=True)
@@ -5786,11 +6078,11 @@ class RestaurantApp(MDApp):
             def _stat_card(icon, title, attr_name, color_bg, color_icon, on_tap=None, has_pdf: bool = False):
                 c = MDCard(
                     orientation='vertical',
-                    padding=[dp(10), dp(10)],
-                    spacing=dp(8),
+                    padding=[dp(10), dp(9)],
+                    spacing=dp(6),
                     radius=[15],
                     md_bg_color=color_bg,
-                    line_color=(color_icon[0], color_icon[1], color_icon[2], 0.24),
+                    line_color=(color_icon[0], color_icon[1], color_icon[2], 0.26),
                     line_width=1,
                     elevation=0,
                     size_hint_y=None,
@@ -5800,14 +6092,14 @@ class RestaurantApp(MDApp):
                 if on_tap:
                     c.bind(on_release=on_tap)
                 top = MDBoxLayout(orientation='horizontal', size_hint_y=None, height=dp(32), spacing=dp(6))
-                top.add_widget(self._ui_icon_pill(icon, (1, 1, 1, 0.92), color_icon, size_dp=28, radius=14, icon_size='16sp'))
+                top.add_widget(self._ui_icon_pill(icon, (1, 1, 1, 0.94), color_icon, size_dp=26, radius=13, icon_size='15sp'))
                 lbl_t = self._ui_wrap_label(
                     title,
                     font_style='Caption',
                     halign='left',
                     bold=True,
                     theme_color='Custom',
-                    text_color=(0.24, 0.27, 0.34, 1),
+                    text_color=(0.22, 0.25, 0.32, 1),
                     min_h=16,
                 )
                 lbl_t.font_size = '11.5sp'
@@ -5815,17 +6107,7 @@ class RestaurantApp(MDApp):
                 lbl_t.pos_hint = {'center_y': 0.5}
                 top.add_widget(lbl_t)
                 if has_pdf:
-                    top.add_widget(
-                        MDIcon(
-                            icon='file-pdf-box',
-                            theme_text_color='Custom',
-                            text_color=(0.82, 0.14, 0.14, 1),
-                            font_size='20sp',
-                            size_hint=(None, None),
-                            size=(dp(20), dp(20)),
-                            pos_hint={'center_y': 0.5},
-                        )
-                    )
+                    top.add_widget(_make_pdf_pill(box_dp=28, icon_sp='18sp', radius_dp=8))
                 val_lbl = MDLabel(
                     text='0,00 DA',
                     halign='center',
@@ -5842,12 +6124,12 @@ class RestaurantApp(MDApp):
                 c.add_widget(val_lbl)
                 return c
 
-            stats_grid.add_widget(_stat_card('check-decagram', 'Ventes Payées', 'lbl_ventes_payees', (0.91, 0.96, 1.0, 1), (0.09, 0.44, 0.84, 1), on_tap=lambda x: self.download_report_mobile('ventes_payees'), has_pdf=True))
-            stats_grid.add_widget(_stat_card('clock-outline', 'Dettes Ventes', 'lbl_dettes_ventes', (1.0, 0.92, 0.92, 1), (0.82, 0.12, 0.12, 1), on_tap=lambda x: self.download_report_mobile('dettes_ventes'), has_pdf=True))
-            stats_grid.add_widget(_stat_card('chart-line-variant', 'Bénéfice Net', 'lbl_total_profit', (0.90, 0.98, 0.95, 1), (0.04, 0.56, 0.35, 1)))
-            stats_grid.add_widget(_stat_card('cash-remove', 'Dépenses', 'lbl_total_depenses', (1.0, 0.95, 0.88, 1), (0.88, 0.42, 0, 1)))
-            stats_grid.add_widget(_stat_card('account-cash', 'Créances Clients', 'lbl_total_creance', (0.95, 0.91, 1.0, 1), (0.52, 0.12, 0.68, 1)))
-            stats_grid.add_widget(_stat_card('truck-fast', 'Dettes Fourn.', 'lbl_total_dette', (1.0, 0.90, 0.90, 1), (0.8, 0.12, 0.16, 1)))
+            stats_grid.add_widget(_stat_card('check-decagram', 'Ventes Payées', 'lbl_ventes_payees', (0.93, 0.97, 1.0, 1), (0.09, 0.44, 0.84, 1), on_tap=lambda x: self.download_report_mobile('ventes_payees'), has_pdf=True))
+            stats_grid.add_widget(_stat_card('clock-outline', 'Dettes Ventes', 'lbl_dettes_ventes', (1.0, 0.94, 0.94, 1), (0.82, 0.12, 0.12, 1), on_tap=lambda x: self.download_report_mobile('dettes_ventes'), has_pdf=True))
+            stats_grid.add_widget(_stat_card('chart-line-variant', 'Bénéfice Net', 'lbl_total_profit', (0.92, 0.99, 0.96, 1), (0.04, 0.56, 0.35, 1)))
+            stats_grid.add_widget(_stat_card('cash-remove', 'Dépenses', 'lbl_total_depenses', (1.0, 0.96, 0.90, 1), (0.88, 0.42, 0, 1)))
+            stats_grid.add_widget(_stat_card('account-cash', 'Créances Clients', 'lbl_total_creance', (0.97, 0.94, 1.0, 1), (0.52, 0.12, 0.68, 1)))
+            stats_grid.add_widget(_stat_card('truck-fast', 'Dettes Fournisseurs', 'lbl_total_dette', (1.0, 0.93, 0.94, 1), (0.8, 0.12, 0.16, 1)))
             self.stats_card_container.add_widget(stats_grid)
 
             self.filter_admin_stats('auj')
@@ -7400,20 +7682,83 @@ class RestaurantApp(MDApp):
         self.all_products = cleaned
         self._reapply_current_product_filters(reset_scroll=(not had_data or filter_changed))
         if self.sm and self.sm.current == 'manage_products':
-            self._reapply_manage_product_filters()
+            self._reapply_manage_product_filters(reset_scroll=False)
 
     def _reapply_current_product_filters(self, reset_scroll: bool = True):
+        self._order_filter_seq = getattr(self, '_order_filter_seq', 0) + 1
+        seq = self._order_filter_seq
         cat = self.current_selected_category
-        base = self.all_products if cat in ('Tout', FAM_ALL) else [p for p in self.all_products if str(p.get('category', '')) == cat]
         query = self.search_field.get_value().lower().strip() if getattr(self, 'search_field', None) else ''
-        if query:
-            tokens = query.split()
-            base = [p for p in base if all(tok in str(p.get('name', '')).lower() for tok in tokens)]
-        self.prepare_products_for_rv(base, reset_scroll=reset_scroll)
+        products_snapshot = list(self.all_products)
 
-    def prepare_products_for_rv(self, products_list: list, reset_scroll: bool = True):
+        def _filter_worker():
+            base = products_snapshot if cat in ('Tout', FAM_ALL) else [p for p in products_snapshot if str(p.get('category', '')) == cat]
+            if query:
+                tokens = query.split()
+                base = [p for p in base if all(tok in str(p.get('name', '')).lower() for tok in tokens)]
+            Clock.schedule_once(lambda dt: self.prepare_products_for_rv(base, reset_scroll=reset_scroll, filter_seq=seq), 0)
+
+        threading.Thread(target=_filter_worker, daemon=True).start()
+
+    def prepare_products_for_rv(self, products_list: list, reset_scroll: bool = True, filter_seq: int = None):
+        if filter_seq is not None and filter_seq != getattr(self, '_order_filter_seq', 0):
+            return
         if not getattr(self, 'rv_products', None):
             return
+        query = self.search_field.get_value().lower().strip() if getattr(self, 'search_field', None) else ''
+        self._last_rv_filter_sig = (self.current_selected_category, query)
+
+        self.order_products_source = list(products_list)
+        if not reset_scroll and self.rv_products.data:
+            keep_count = min(len(self.order_products_source), max(50, getattr(self, 'order_page_offset', 50)))
+            self.order_page_offset = 0
+            self.is_loading_more_order = True
+            batch = self.order_products_source[:keep_count]
+            seq = getattr(self, '_order_filter_seq', 0)
+            threading.Thread(
+                target=self._process_order_batch_worker,
+                args=(batch, False, len(batch), seq, True),
+                daemon=True,
+            ).start()
+            return
+
+        self.order_page_offset = 0
+        self.is_loading_more_order = False
+        self.rv_products.loading_lock = False
+        self.rv_products.scroll_y = 1.0
+        self.rv_products.data = []
+        self.load_more_order_products(reset=True)
+
+    def load_more_order_products(self, reset: bool = False):
+        if getattr(self, 'is_loading_more_order', False) and not reset:
+            return
+        if reset:
+            self.order_page_offset = 0
+            self.is_loading_more_order = False
+            if self.rv_products:
+                self.rv_products.loading_lock = False
+                self.rv_products.scroll_y = 1.0
+                self.rv_products.data = []
+
+        src = getattr(self, 'order_products_source', [])
+        total_items = len(src)
+        if self.order_page_offset >= total_items:
+            self.is_loading_more_order = False
+            if self.rv_products:
+                self.rv_products.loading_lock = False
+            return
+        self.is_loading_more_order = True
+        start = self.order_page_offset
+        end = min(start + 50, total_items)
+        batch = src[start:end]
+        seq = getattr(self, '_order_filter_seq', 0)
+        threading.Thread(
+            target=self._process_order_batch_worker,
+            args=(batch, reset, len(batch), seq, False),
+            daemon=True,
+        ).start()
+
+    def _process_order_batch_worker(self, batch: list, reset: bool, batch_len: int, seq: int, replace_in_place: bool):
         today_str = datetime.now().strftime('%Y-%m-%d')
         _, candidate_keys = self.image_cache.build_server_keys(
             self.local_server_ip,
@@ -7422,7 +7767,7 @@ class RestaurantApp(MDApp):
         )
         rv_data = []
         missing_images = []
-        for p in products_list:
+        for p in batch:
             p_id = str(p.get('id', ''))
             image_filename = str(p.get('image') or '').strip()
             cached_url = ''
@@ -7449,15 +7794,31 @@ class RestaurantApp(MDApp):
                 'selectable': True,
             })
 
-        query = self.search_field.get_value().lower().strip() if getattr(self, 'search_field', None) else ''
-        self._last_rv_filter_sig = (self.current_selected_category, query)
-        self._preserve_rv_scroll_on_append(self.rv_products, rv_data, reset=reset_scroll)
+        self._append_order_batch(rv_data, missing_images, reset, batch_len, seq, replace_in_place)
+
+    @mainthread
+    def _append_order_batch(self, new_data: list, missing_images: list, reset: bool, consumed_len: int, seq: int, replace_in_place: bool):
+        if seq != getattr(self, '_order_filter_seq', 0) or not getattr(self, 'rv_products', None):
+            self.is_loading_more_order = False
+            return
+        if replace_in_place:
+            prev_y = max(0.0, min(1.0, float(getattr(self.rv_products, 'scroll_y', 1.0))))
+            self.order_page_offset = consumed_len
+            self.rv_products.data = new_data
+            self.rv_products.refresh_from_data()
+            Clock.schedule_once(lambda dt: setattr(self.rv_products, 'scroll_y', prev_y), 0)
+            self.rv_products.loading_lock = False
+        else:
+            self.order_page_offset = consumed_len if reset else (self.order_page_offset + consumed_len)
+            self._preserve_rv_scroll_on_append(self.rv_products, new_data, reset=reset)
+        self.is_loading_more_order = False
+
         if missing_images and self.is_server_reachable:
             Clock.schedule_once(
                 lambda dt, items=missing_images: [
                     self.ensure_product_image(pid, fn) for pid, fn in items if self.is_server_reachable
                 ],
-                0.25,
+                0.15,
             )
 
     def ensure_product_image(self, product_id: str, image_filename: str) -> str:
@@ -7938,11 +8299,36 @@ class RestaurantApp(MDApp):
             self.lbl_cart_screen_total.text = FinancialEngine.format_money(total)
         self.update_cart_btn()
 
-    def remove_from_cart(self, item: dict):
-        if item in self.cart:
-            self.cart.remove(item)
-            self.refresh_cart_screen_items()
-            if not self.cart and self.sm.current == 'cart':
+    def remove_from_cart(self, item: dict, card_widget=None):
+        idx = next((i for i, x in enumerate(self.cart) if x is item), None)
+        if idx is None:
+            try:
+                idx = self.cart.index(item)
+            except ValueError:
+                return
+        self.cart.pop(idx)
+
+        container = getattr(self, 'cart_list_container', None)
+        if container is not None:
+            target = card_widget if (card_widget is not None and card_widget.parent is container) else None
+            if target is None:
+                for child in list(container.children):
+                    if getattr(child, 'item', None) is item:
+                        target = child
+                        break
+            if target is not None:
+                Animation.cancel_all(target)
+                container.remove_widget(target)
+
+        if getattr(self, 'cart_toolbar', None):
+            self.cart_toolbar.title = f'Panier ({len(self.cart)})'
+
+        self.update_cart_totals_live()
+
+        if not self.cart:
+            if container is not None:
+                container.clear_widgets()
+            if getattr(self, 'sm', None) and self.sm.current == 'cart':
                 self.back_to_order()
 
     def open_edit_note_dialog(self, item: dict, card_widget=None):
@@ -8212,9 +8598,9 @@ class RestaurantApp(MDApp):
             card.add_widget(mid_box)
 
             price_str = 'Gratuit' if addon_price == 0 else f'+{FinancialEngine.format_money(addon_price)}'
-            p_bg = (0.90, 0.98, 0.92, 1) if addon_price == 0 else (0.91, 0.95, 1, 1)
-            p_col = (0.04, 0.58, 0.22, 1) if addon_price == 0 else (0.09, 0.44, 0.84, 1)
-            p_border = (0.72, 0.89, 0.76, 1) if addon_price == 0 else (0.76, 0.86, 0.97, 1)
+            p_bg = (0.91, 0.95, 1, 1)
+            p_col = (0.09, 0.44, 0.84, 1)
+            p_border = (0.76, 0.86, 0.97, 1)
             price_pill = MDCard(
                 size_hint=(None, None),
                 height=dp(30),
@@ -8855,21 +9241,87 @@ class RestaurantApp(MDApp):
     def _reapply_manage_product_filters(self, reset_scroll: bool = True):
         if not getattr(self, 'rv_manage_products', None):
             return
+        self._manage_filter_seq = getattr(self, '_manage_filter_seq', 0) + 1
+        seq = self._manage_filter_seq
         cat = getattr(self, 'manage_selected_category', FAM_ALL)
-        base = self.all_products if cat in ('Tout', FAM_ALL) else [p for p in self.all_products if str(p.get('category', '')) == cat]
         query = self.manage_search_field.get_value().lower().strip() if getattr(self, 'manage_search_field', None) else ''
-        if query:
-            if query == 'promo':
-                base = [p for p in base if p.get('has_promo', False)]
-            else:
-                tokens = query.split()
-                base = [
-                    p for p in base
-                    if all(tok in str(p.get('name', '')).lower() for tok in tokens)
-                    or query in str(p.get('notes', '')).lower()
-                    or query in str(p.get('description', '')).lower()
-                ]
+        products_snapshot = list(self.all_products)
 
+        def _filter_worker():
+            base = products_snapshot if cat in ('Tout', FAM_ALL) else [p for p in products_snapshot if str(p.get('category', '')) == cat]
+            if query:
+                if query == 'promo':
+                    base = [p for p in base if p.get('has_promo', False)]
+                else:
+                    tokens = query.split()
+                    base = [
+                        p for p in base
+                        if all(tok in str(p.get('name', '')).lower() for tok in tokens)
+                        or query in str(p.get('notes', '')).lower()
+                        or query in str(p.get('description', '')).lower()
+                    ]
+            Clock.schedule_once(lambda dt: self._prepare_manage_products_for_rv(base, reset_scroll=reset_scroll, filter_seq=seq), 0)
+
+        threading.Thread(target=_filter_worker, daemon=True).start()
+
+    @mainthread
+    def _prepare_manage_products_for_rv(self, products_list: list, reset_scroll: bool = True, filter_seq: int = None):
+        if filter_seq is not None and filter_seq != getattr(self, '_manage_filter_seq', 0):
+            return
+        if not getattr(self, 'rv_manage_products', None):
+            return
+
+        self.manage_products_source = list(products_list)
+        if not reset_scroll and self.rv_manage_products.data:
+            keep_count = min(len(self.manage_products_source), max(50, getattr(self, 'manage_page_offset', 50)))
+            self.manage_page_offset = 0
+            self.is_loading_more_manage = True
+            batch = self.manage_products_source[:keep_count]
+            seq = getattr(self, '_manage_filter_seq', 0)
+            threading.Thread(
+                target=self._process_manage_batch_worker,
+                args=(batch, False, len(batch), seq, True),
+                daemon=True,
+            ).start()
+            return
+
+        self.manage_page_offset = 0
+        self.is_loading_more_manage = False
+        self.rv_manage_products.loading_lock = False
+        self.rv_manage_products.scroll_y = 1.0
+        self.rv_manage_products.data = []
+        self.load_more_manage_products(reset=True)
+
+    def load_more_manage_products(self, reset: bool = False):
+        if getattr(self, 'is_loading_more_manage', False) and not reset:
+            return
+        if reset:
+            self.manage_page_offset = 0
+            self.is_loading_more_manage = False
+            if self.rv_manage_products:
+                self.rv_manage_products.loading_lock = False
+                self.rv_manage_products.scroll_y = 1.0
+                self.rv_manage_products.data = []
+
+        src = getattr(self, 'manage_products_source', [])
+        total_items = len(src)
+        if self.manage_page_offset >= total_items:
+            self.is_loading_more_manage = False
+            if self.rv_manage_products:
+                self.rv_manage_products.loading_lock = False
+            return
+        self.is_loading_more_manage = True
+        start = self.manage_page_offset
+        end = min(start + 50, total_items)
+        batch = src[start:end]
+        seq = getattr(self, '_manage_filter_seq', 0)
+        threading.Thread(
+            target=self._process_manage_batch_worker,
+            args=(batch, reset, len(batch), seq, False),
+            daemon=True,
+        ).start()
+
+    def _process_manage_batch_worker(self, batch: list, reset: bool, batch_len: int, seq: int, replace_in_place: bool):
         today_str = datetime.now().strftime('%Y-%m-%d')
         _, candidate_keys = self.image_cache.build_server_keys(
             self.local_server_ip,
@@ -8878,7 +9330,7 @@ class RestaurantApp(MDApp):
         )
         rv_data = []
         missing_images = []
-        for p in base:
+        for p in batch:
             p_id = str(p.get('id', ''))
             image_filename = str(p.get('image') or '').strip()
             cached_url = ''
@@ -8930,20 +9382,31 @@ class RestaurantApp(MDApp):
                 'raw_data': p,
             })
 
-        if reset_scroll:
-            self._preserve_rv_scroll_on_append(self.rv_manage_products, rv_data, reset=True)
-        else:
+        self._append_manage_batch(rv_data, missing_images, reset, batch_len, seq, replace_in_place)
+
+    @mainthread
+    def _append_manage_batch(self, new_data: list, missing_images: list, reset: bool, consumed_len: int, seq: int, replace_in_place: bool):
+        if seq != getattr(self, '_manage_filter_seq', 0) or not getattr(self, 'rv_manage_products', None):
+            self.is_loading_more_manage = False
+            return
+        if replace_in_place:
             prev_y = max(0.0, min(1.0, float(getattr(self.rv_manage_products, 'scroll_y', 1.0))))
-            self.rv_manage_products.data = rv_data
+            self.manage_page_offset = consumed_len
+            self.rv_manage_products.data = new_data
             self.rv_manage_products.refresh_from_data()
             Clock.schedule_once(lambda dt: setattr(self.rv_manage_products, 'scroll_y', prev_y), 0)
+            self.rv_manage_products.loading_lock = False
+        else:
+            self.manage_page_offset = consumed_len if reset else (self.manage_page_offset + consumed_len)
+            self._preserve_rv_scroll_on_append(self.rv_manage_products, new_data, reset=reset)
+        self.is_loading_more_manage = False
 
         if missing_images and self.is_server_reachable:
             Clock.schedule_once(
                 lambda dt, items=missing_images: [
                     self.ensure_product_image(pid, fn) for pid, fn in items if self.is_server_reachable
                 ],
-                0.25,
+                0.15,
             )
 
     def toggle_product_availability(self, product: dict):
@@ -9819,64 +10282,6 @@ class RestaurantApp(MDApp):
         self.notify('Hors ligne : dépense sauvegardée localement.', 'warning')
         self._reset_notification_state(0)
 
-    def open_expense_history_dialog(self, instance=None):
-        if getattr(self, 'expense_dialog', None):
-            self.expense_dialog.dismiss()
-        if getattr(self, 'history_exp_dialog', None):
-            try:
-                self.history_exp_dialog.dismiss()
-            except Exception:
-                pass
-        today_str = datetime.now().strftime('%Y-%m-%d')
-        self.expense_start_date = today_str
-        self.expense_end_date = today_str
-        self.current_exp_category = FAM_ALL
-
-        content = MDBoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, height=min(dp(595), Window.height * 0.82), padding=[0, dp(2), 0, 0])
-        filter_card = MDCard(orientation='vertical', size_hint=(1, None), adaptive_height=True, radius=[12], elevation=0, md_bg_color=(0.96, 0.97, 0.99, 1), line_color=(0.88, 0.9, 0.94, 1), line_width=1, padding=dp(8), spacing=dp(8))
-
-        tabs_container, self.exp_period_btns = self._ui_period_tabs(self.filter_expenses_list, self.open_expense_date_picker, include_all_time=True)
-        filter_card.add_widget(tabs_container)
-
-        self.btn_exp_filter = MDCard(orientation='horizontal', size_hint=(1, None), height=dp(38), radius=[10], elevation=0, md_bg_color=(0.22, 0.24, 0.28, 1), ripple_behavior=True, padding=[dp(12), 0], spacing=dp(8), on_release=self.open_expense_filter_menu)
-        self.btn_exp_filter.add_widget(MDIcon(icon='filter-variant', theme_text_color='Custom', text_color=(1, 1, 1, 1), font_size='18sp', size_hint_x=None, width=dp(20), pos_hint={'center_y': 0.5}))
-        self.lbl_exp_filter = MDLabel(text='FILTRER PAR CATÉGORIE', halign='center', valign='middle', bold=True, font_size='13sp', theme_text_color='Custom', text_color=(1, 1, 1, 1))
-        self.btn_exp_filter.add_widget(self.lbl_exp_filter)
-        self.btn_exp_filter.add_widget(MDIcon(icon='chevron-down', theme_text_color='Custom', text_color=(1, 1, 1, 1), font_size='20sp', size_hint_x=None, width=dp(20), pos_hint={'center_y': 0.5}))
-        filter_card.add_widget(self.btn_exp_filter)
-
-        self.lbl_exp_period = MDLabel(text='', halign='center', font_style='Caption', bold=True, theme_text_color='Secondary', size_hint_y=None, height=dp(18))
-        filter_card.add_widget(self.lbl_exp_period)
-        content.add_widget(filter_card)
-
-        self.exp_scroll = MDScrollView(size_hint_y=1, bar_width=dp(3))
-        self.exp_list_layout = MDBoxLayout(orientation='vertical', spacing=dp(8), adaptive_height=True, padding=[0, dp(2), dp(2), dp(4)])
-        self.exp_scroll.add_widget(self.exp_list_layout)
-        content.add_widget(self.exp_scroll)
-
-        total_card = MDCard(orientation='horizontal', size_hint=(1, None), height=dp(46), radius=[12], elevation=0, md_bg_color=(1, 0.95, 0.95, 1), line_color=(0.92, 0.72, 0.72, 1), line_width=1, padding=[dp(14), 0])
-        total_card.add_widget(MDLabel(text='TOTAL DÉPENSES', font_style='Caption', bold=True, theme_text_color='Custom', text_color=(0.75, 0.15, 0.15, 1), valign='middle', size_hint_x=0.45))
-        self.lbl_exp_total = MDLabel(text='0,00 DA', bold=True, font_style='H6', theme_text_color='Custom', text_color=(0.82, 0.1, 0.1, 1), halign='right', valign='middle', size_hint_x=0.55)
-        total_card.add_widget(self.lbl_exp_total)
-        content.add_widget(total_card)
-
-        btns = MDBoxLayout(orientation='horizontal', spacing=dp(10), size_hint=(1, None), height=dp(48))
-        btns.add_widget(self._ui_card_btn('FERMER', (0.92, 0.93, 0.95, 1), text_color=(0.35, 0.35, 0.4, 1), size_hint_x=0.38, on_release=lambda x: self.history_exp_dialog.dismiss()))
-        btns.add_widget(self._ui_card_btn('NOUVELLE', self.theme_cls.primary_color, icon='plus-circle-outline', size_hint_x=0.62, font_size='14sp', elevation=1, on_release=lambda x: [self.history_exp_dialog.dismiss(), self.open_add_expense_dialog()]))
-        content.add_widget(btns)
-
-        self.history_exp_dialog = MDDialog(
-            title='Historique des dépenses',
-            type='custom',
-            content_cls=content,
-            size_hint=(0.96, None),
-            radius=[18, 18, 18, 18],
-            buttons=[],
-        )
-        self._fit_dialog(self.history_exp_dialog)
-        self.history_exp_dialog.open()
-        self.filter_expenses_list('auj')
-
     def open_expense_date_picker(self, instance):
         dp_dlg = MDDatePicker(mode='range')
         dp_dlg.bind(on_save=lambda inst, val, dr: self.filter_expenses_list('custom', dr[0], dr[-1]) if dr else self.filter_expenses_list('custom', val, val))
@@ -9935,10 +10340,256 @@ class RestaurantApp(MDApp):
                 self.lbl_exp_filter.text = f'FILTRE : {code}'
         self.fetch_expenses_list()
 
+    def open_expense_history_dialog(self, instance=None):
+        from kivy.uix.recycleboxlayout import RecycleBoxLayout
+
+        if getattr(self, 'expense_dialog', None):
+            self.expense_dialog.dismiss()
+        if getattr(self, 'history_exp_dialog', None):
+            try:
+                self.history_exp_dialog.dismiss()
+            except Exception:
+                pass
+        today_str = datetime.now().strftime('%Y-%m-%d')
+        self.expense_start_date = today_str
+        self.expense_end_date = today_str
+        self.current_exp_category = FAM_ALL
+
+        content = MDBoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, height=min(dp(595), Window.height * 0.82), padding=[0, dp(2), 0, 0])
+        filter_card = MDCard(orientation='vertical', size_hint=(1, None), adaptive_height=True, radius=[12], elevation=0, md_bg_color=(0.96, 0.97, 0.99, 1), line_color=(0.88, 0.9, 0.94, 1), line_width=1, padding=dp(8), spacing=dp(8))
+
+        tabs_container, self.exp_period_btns = self._ui_period_tabs(self.filter_expenses_list, self.open_expense_date_picker, include_all_time=True)
+        filter_card.add_widget(tabs_container)
+
+        self.btn_exp_filter = MDCard(orientation='horizontal', size_hint=(1, None), height=dp(38), radius=[10], elevation=0, md_bg_color=(0.22, 0.24, 0.28, 1), ripple_behavior=True, padding=[dp(12), 0], spacing=dp(8), on_release=self.open_expense_filter_menu)
+        self.btn_exp_filter.add_widget(MDIcon(icon='filter-variant', theme_text_color='Custom', text_color=(1, 1, 1, 1), font_size='18sp', size_hint_x=None, width=dp(20), pos_hint={'center_y': 0.5}))
+        self.lbl_exp_filter = MDLabel(text='FILTRER PAR CATÉGORIE', halign='center', valign='middle', bold=True, font_size='13sp', theme_text_color='Custom', text_color=(1, 1, 1, 1))
+        self.btn_exp_filter.add_widget(self.lbl_exp_filter)
+        self.btn_exp_filter.add_widget(MDIcon(icon='chevron-down', theme_text_color='Custom', text_color=(1, 1, 1, 1), font_size='20sp', size_hint_x=None, width=dp(20), pos_hint={'center_y': 0.5}))
+        filter_card.add_widget(self.btn_exp_filter)
+
+        self.lbl_exp_period = MDLabel(text='', halign='center', font_style='Caption', bold=True, theme_text_color='Secondary', size_hint_y=None, height=dp(18))
+        filter_card.add_widget(self.lbl_exp_period)
+        content.add_widget(filter_card)
+
+        class _ExpenseHistoryRow(RecycleDataViewBehavior, MDCard):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.orientation = 'horizontal'
+                self.size_hint_y = None
+                self.height = dp(90)
+                self.radius = [12]
+                self.elevation = 0
+                self.line_width = 1
+                self.padding = [dp(10), dp(8)]
+                self.spacing = dp(10)
+                self._raw_item = None
+
+                self.badge = MDCard(
+                    size_hint=(None, None),
+                    size=(dp(40), dp(40)),
+                    radius=[20],
+                    elevation=0,
+                    pos_hint={'center_y': 0.5},
+                )
+                b_fl = MDFloatLayout()
+                self.badge_ico = MDIcon(
+                    icon='cash-minus',
+                    theme_text_color='Custom',
+                    font_size='21sp',
+                    size_hint=(None, None),
+                    size=(dp(24), dp(24)),
+                    halign='center',
+                    valign='middle',
+                    pos_hint={'center_x': 0.5, 'center_y': 0.5},
+                )
+                b_fl.add_widget(self.badge_ico)
+                self.badge.add_widget(b_fl)
+                self.add_widget(self.badge)
+
+                info_box = MDBoxLayout(orientation='vertical', size_hint_x=1, spacing=dp(2), pos_hint={'center_y': 0.5})
+                top_row = MDBoxLayout(orientation='horizontal', size_hint_y=None, height=dp(22), spacing=dp(6))
+                self.lbl_cat = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_style='Subtitle2',
+                    bold=True,
+                    theme_text_color='Primary',
+                    shorten=True,
+                    shorten_from='right',
+                    size_hint_x=1,
+                    valign='middle',
+                )
+                self.lbl_amt = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_style='Subtitle2',
+                    bold=True,
+                    theme_text_color='Custom',
+                    text_color=(0.82, 0.12, 0.12, 1),
+                    halign='right',
+                    valign='middle',
+                    size_hint_x=None,
+                    width=dp(96),
+                    max_lines=1,
+                )
+                top_row.add_widget(self.lbl_cat)
+                top_row.add_widget(self.lbl_amt)
+
+                self.lbl_desc = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_style='Caption',
+                    theme_text_color='Secondary',
+                    max_lines=2,
+                    shorten=True,
+                    shorten_from='right',
+                    valign='center',
+                    size_hint_y=1,
+                )
+                self.lbl_desc.bind(size=lambda inst, val: setattr(inst, 'text_size', val))
+
+                self.lbl_meta = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_style='Caption',
+                    theme_text_color='Hint',
+                    shorten=True,
+                    size_hint_y=None,
+                    height=dp(16),
+                )
+                info_box.add_widget(top_row)
+                info_box.add_widget(self.lbl_desc)
+                info_box.add_widget(self.lbl_meta)
+                self.add_widget(info_box)
+
+                self.acts = MDBoxLayout(orientation='horizontal', size_hint=(None, None), size=(dp(74), dp(34)), spacing=dp(6), pos_hint={'center_y': 0.5})
+                self.btn_edit = MDCard(size_hint=(None, None), size=(dp(34), dp(34)), radius=[10], elevation=0, md_bg_color=(0.91, 0.95, 1, 1), ripple_behavior=True, on_release=self._on_edit)
+                efl = MDFloatLayout()
+                efl.add_widget(MDIcon(icon='pencil-outline', theme_text_color='Custom', text_color=(0.08, 0.45, 0.82, 1), font_size='18sp', size_hint=(None, None), size=(dp(20), dp(20)), halign='center', valign='middle', pos_hint={'center_x': 0.5, 'center_y': 0.5}))
+                self.btn_edit.add_widget(efl)
+
+                self.btn_del = MDCard(size_hint=(None, None), size=(dp(34), dp(34)), radius=[10], elevation=0, md_bg_color=(1, 0.93, 0.93, 1), ripple_behavior=True, on_release=self._on_del)
+                dfl = MDFloatLayout()
+                dfl.add_widget(MDIcon(icon='trash-can-outline', theme_text_color='Custom', text_color=(0.82, 0.12, 0.12, 1), font_size='18sp', size_hint=(None, None), size=(dp(20), dp(20)), halign='center', valign='middle', pos_hint={'center_x': 0.5, 'center_y': 0.5}))
+                self.btn_del.add_widget(dfl)
+
+                self.acts.add_widget(self.btn_edit)
+                self.acts.add_widget(self.btn_del)
+                self.add_widget(self.acts)
+
+            def _on_edit(self, *args):
+                app = MDApp.get_running_app()
+                if app and self._raw_item:
+                    if getattr(app, 'history_exp_dialog', None):
+                        app.history_exp_dialog.dismiss()
+                    app.open_add_expense_dialog(edit_data=self._raw_item)
+
+            def _on_del(self, *args):
+                app = MDApp.get_running_app()
+                if app and self._raw_item:
+                    app.confirm_delete_expense(self._raw_item['id'])
+
+            def refresh_view_attrs(self, rv, index, data):
+                self.index = index
+                is_empty = bool(data.get('is_empty', False))
+                self._raw_item = data.get('raw_item')
+                self.badge_ico.icon = data.get('icon', 'cash-minus')
+                self.badge_ico.text_color = data.get('icon_color', (0.8, 0.14, 0.14, 1))
+                self.badge.md_bg_color = data.get('icon_bg', (1, 0.93, 0.93, 1))
+
+                self.lbl_cat.text = data.get('cat_text', '')
+                self.lbl_amt.text = data.get('amt_text', '')
+                self.lbl_amt.width = dp(96) if data.get('amt_text') else 0
+                self.lbl_desc.text = data.get('desc_text', '')
+                self.lbl_meta.text = data.get('meta_text', '')
+
+                if is_empty:
+                    self.md_bg_color = (0.98, 0.98, 0.99, 1)
+                    self.line_color = (0.90, 0.91, 0.94, 1)
+                    self.acts.size = (0, 0)
+                    self.acts.opacity = 0
+                    self.acts.disabled = True
+                else:
+                    self.md_bg_color = (1, 1, 1, 1)
+                    self.line_color = (0.89, 0.91, 0.94, 1)
+                    self.acts.size = (dp(74), dp(34))
+                    self.acts.opacity = 1
+                    self.acts.disabled = False
+                return super().refresh_view_attrs(rv, index, {})
+
+        self.rv_expenses = _SmoothRecycleView(size_hint=(1, 1))
+        lm_exp = RecycleBoxLayout(
+            default_size=(None, dp(90)),
+            default_size_hint=(1, None),
+            size_hint_y=None,
+            orientation='vertical',
+            spacing=dp(8),
+            padding=[0, dp(2), dp(2), dp(4)],
+        )
+        lm_exp.bind(minimum_height=lm_exp.setter('height'))
+        lm_exp.viewclass = _ExpenseHistoryRow
+        self.rv_expenses.add_widget(lm_exp)
+        self.rv_expenses.viewclass = _ExpenseHistoryRow
+        content.add_widget(self.rv_expenses)
+
+        total_card = MDCard(orientation='horizontal', size_hint=(1, None), height=dp(46), radius=[12], elevation=0, md_bg_color=(1, 0.95, 0.95, 1), line_color=(0.92, 0.72, 0.72, 1), line_width=1, padding=[dp(14), 0])
+        total_card.add_widget(MDLabel(text='TOTAL DÉPENSES', font_style='Caption', bold=True, theme_text_color='Custom', text_color=(0.75, 0.15, 0.15, 1), valign='middle', size_hint_x=0.45))
+        self.lbl_exp_total = MDLabel(text='0,00 DA', bold=True, font_style='H6', theme_text_color='Custom', text_color=(0.82, 0.1, 0.1, 1), halign='right', valign='middle', size_hint_x=0.55)
+        total_card.add_widget(self.lbl_exp_total)
+        content.add_widget(total_card)
+
+        btns = MDBoxLayout(orientation='horizontal', spacing=dp(10), size_hint=(1, None), height=dp(48))
+        btns.add_widget(self._ui_card_btn('FERMER', (0.92, 0.93, 0.95, 1), text_color=(0.35, 0.35, 0.4, 1), size_hint_x=0.38, on_release=lambda x: self.history_exp_dialog.dismiss()))
+        btns.add_widget(self._ui_card_btn('NOUVELLE', self.theme_cls.primary_color, icon='plus-circle-outline', size_hint_x=0.62, font_size='14sp', elevation=1, on_release=lambda x: [self.history_exp_dialog.dismiss(), self.open_add_expense_dialog()]))
+        content.add_widget(btns)
+
+        self.history_exp_dialog = MDDialog(
+            title='Historique des dépenses',
+            type='custom',
+            content_cls=content,
+            size_hint=(0.96, None),
+            radius=[18, 18, 18, 18],
+            buttons=[],
+        )
+        self._fit_dialog(self.history_exp_dialog)
+        self.history_exp_dialog.open()
+        self.filter_expenses_list('auj')
+
     def fetch_expenses_list(self):
-        self.exp_list_layout.clear_widgets()
+        if not getattr(self, 'rv_expenses', None):
+            return
+        self._preserve_rv_scroll_on_append(
+            self.rv_expenses,
+            [{
+                'is_empty': True,
+                'icon': 'timer-sand',
+                'icon_color': (0.5, 0.5, 0.5, 1),
+                'icon_bg': (0.94, 0.95, 0.97, 1),
+                'cat_text': 'Chargement...',
+                'amt_text': '',
+                'desc_text': 'Veuillez patienter',
+                'meta_text': '',
+                'raw_item': None,
+            }],
+            reset=True,
+        )
         if not self.is_server_reachable:
-            self.exp_list_layout.add_widget(MDLabel(text='Historique indisponible hors ligne.', halign='center', theme_text_color='Hint'))
+            self._preserve_rv_scroll_on_append(
+                self.rv_expenses,
+                [{
+                    'is_empty': True,
+                    'icon': 'wifi-off',
+                    'icon_color': (0.5, 0.5, 0.5, 1),
+                    'icon_bg': (0.94, 0.95, 0.97, 1),
+                    'cat_text': 'Hors Ligne',
+                    'amt_text': '',
+                    'desc_text': 'Historique indisponible hors ligne.',
+                    'meta_text': '',
+                    'raw_item': None,
+                }],
+                reset=True,
+            )
             return
         url = f'{self.api_base}/api/get_expenses?start_date={self.expense_start_date}&end_date={self.expense_end_date}'
 
@@ -9952,6 +10603,7 @@ class RestaurantApp(MDApp):
                 data = [it for it in data if str(it.get('category', '')).strip() == cat_filter]
 
             total = Decimal('0.00')
+            rv_rows = []
             for item in data:
                 amt = FinancialEngine.to_decimal(item.get('amount', 0))
                 total += amt
@@ -9959,45 +10611,33 @@ class RestaurantApp(MDApp):
                 desc_raw = str(item.get('description', '-') or '-')
                 user_raw = str(item.get('user', '') or '')
                 st = get_expense_style(cat_raw)
-                card = MDCard(
-                    orientation='horizontal',
-                    padding=[dp(10), dp(10)],
-                    spacing=dp(10),
-                    size_hint_y=None,
-                    adaptive_height=True,
-                    radius=[12],
-                    md_bg_color=(1, 1, 1, 1),
-                    line_color=(0.89, 0.91, 0.94, 1),
-                    line_width=1,
-                    elevation=0,
-                )
-                card.add_widget(self._ui_icon_pill(st['icon'], st['bg'], st['color'], size_dp=40, radius=20, icon_size='22sp'))
-
-                info_box = MDBoxLayout(orientation='vertical', size_hint_x=1, adaptive_height=True, spacing=dp(2), pos_hint={'center_y': 0.5})
-                top_row = MDBoxLayout(orientation='horizontal', size_hint_y=None, height=dp(22), spacing=dp(6))
-                top_row.add_widget(MDLabel(text=self.fix_text(cat_raw), font_name='ArabicFont', font_style='Subtitle2', bold=True, theme_text_color='Primary', shorten=True, shorten_from='right', size_hint_x=1, valign='middle'))
-                top_row.add_widget(MDLabel(text=FinancialEngine.format_money(amt), font_name='ArabicFont', font_style='Subtitle2', bold=True, theme_text_color='Custom', text_color=(0.82, 0.12, 0.12, 1), halign='right', valign='middle', adaptive_width=True))
-                info_box.add_widget(top_row)
-                lbl_d = self._ui_wrap_label(self.fix_text(desc_raw), font_style='Caption', theme_color='Secondary', min_h=16)
-                lbl_d.max_lines = 2
-                info_box.add_widget(lbl_d)
-                info_box.add_widget(MDLabel(text=f"{item['date']} | {self.fix_text(user_raw)}", font_name='ArabicFont', font_style='Caption', theme_text_color='Hint', adaptive_height=True, shorten=True))
-                card.add_widget(info_box)
-
-                acts = MDBoxLayout(orientation='horizontal', size_hint=(None, None), size=(dp(74), dp(34)), spacing=dp(6), pos_hint={'center_y': 0.5})
-                acts.add_widget(self._ui_icon_pill('pencil-outline', (0.91, 0.95, 1, 1), (0.08, 0.45, 0.82, 1), on_release=lambda x, i=item: [self.history_exp_dialog.dismiss(), self.open_add_expense_dialog(edit_data=i)], size_dp=34, icon_size='18sp'))
-                acts.add_widget(self._ui_icon_pill('trash-can-outline', (1, 0.93, 0.93, 1), (0.82, 0.12, 0.12, 1), on_release=lambda x, eid=item['id']: self.confirm_delete_expense(eid), size_dp=34, icon_size='18sp'))
-                card.add_widget(acts)
-                self.exp_list_layout.add_widget(card)
+                rv_rows.append({
+                    'is_empty': False,
+                    'icon': st['icon'],
+                    'icon_color': st['color'],
+                    'icon_bg': st['bg'],
+                    'cat_text': self.fix_text(cat_raw),
+                    'amt_text': FinancialEngine.format_money(amt),
+                    'desc_text': self.fix_text(desc_raw),
+                    'meta_text': f"{item.get('date', '')} | {self.fix_text(user_raw)}",
+                    'raw_item': item,
+                })
 
             self.lbl_exp_total.text = FinancialEngine.format_money(total)
-            if not data:
-                empty_card = MDCard(orientation='vertical', size_hint=(1, None), height=dp(140), radius=[12], elevation=0, md_bg_color=(0.98, 0.98, 0.99, 1), line_color=(0.90, 0.91, 0.94, 1), line_width=1, padding=dp(16), spacing=dp(8))
-                empty_card.add_widget(MDBoxLayout())
-                empty_card.add_widget(MDIcon(icon='receipt-text-outline', theme_text_color='Hint', font_size='38sp', halign='center', pos_hint={'center_x': 0.5}))
-                empty_card.add_widget(MDLabel(text='Aucune dépense sur cette période.', halign='center', font_style='Body2', theme_text_color='Hint', adaptive_height=True))
-                empty_card.add_widget(MDBoxLayout())
-                self.exp_list_layout.add_widget(empty_card)
+            if not rv_rows:
+                rv_rows.append({
+                    'is_empty': True,
+                    'icon': 'receipt-text-outline',
+                    'icon_color': (0.5, 0.5, 0.5, 1),
+                    'icon_bg': (0.94, 0.95, 0.97, 1),
+                    'cat_text': 'Aucune dépense',
+                    'amt_text': '',
+                    'desc_text': 'Aucune dépense sur cette période.',
+                    'meta_text': '',
+                    'raw_item': None,
+                })
+            if getattr(self, 'rv_expenses', None):
+                self._preserve_rv_scroll_on_append(self.rv_expenses, rv_rows, reset=True)
 
         UrlRequest(url, on_success=_on_ok, on_failure=lambda r, e: self.notify('Erreur réseau', 'error'), on_error=lambda r, e: self.notify('Erreur réseau', 'error'), timeout=6)
 
@@ -10170,17 +10810,21 @@ class RestaurantApp(MDApp):
         query = self.entity_search.get_value() if hasattr(self, 'entity_search') else text_arg
         if self._entity_search_event:
             self._entity_search_event.cancel()
-        self._entity_search_event = Clock.schedule_once(lambda dt: self._mgmt_search_worker(query), 0.20)
+        self._entity_search_event = Clock.schedule_once(
+            lambda dt: threading.Thread(target=self._mgmt_search_worker, args=(query,), daemon=True).start(),
+            0.22,
+        )
 
     def _mgmt_search_worker(self, text: str):
-        source = self.all_clients if self.current_entity_type_mgmt == 'account' else self.all_suppliers
+        source = list(self.all_clients if self.current_entity_type_mgmt == 'account' else self.all_suppliers)
         if not text:
-            self.populate_entity_manager_list(list(source))
+            self.populate_entity_manager_list(source)
             return
         txt = text.lower()
         filtered = [e for e in source if txt in str(e.get('name', '')).lower() or txt in str(e.get('phone', '')).lower()]
         self.populate_entity_manager_list(filtered)
 
+    @mainthread
     def populate_entity_manager_list(self, entities: list):
         if getattr(self, 'current_entity_sort', 'name') == 'balance':
             sorted_entities = sorted(entities, key=lambda x: FinancialEngine.to_decimal(x.get('balance', 0)), reverse=True)
@@ -11418,6 +12062,8 @@ class RestaurantApp(MDApp):
         self._preserve_rv_scroll_on_append(self.rv_history, list(self.history_rv_data), reset=True)
 
     def handle_pending_item(self, key: str):
+        from kivy.uix.recycleboxlayout import RecycleBoxLayout
+
         if not self.offline_store.exists(key):
             return
         item_data = self.offline_store.get(key)
@@ -11427,6 +12073,13 @@ class RestaurantApp(MDApp):
 
         if getattr(self, 'pending_dialog', None):
             self.pending_dialog.dismiss()
+
+        if getattr(self, 'srv_dialog', None):
+            try:
+                self.srv_dialog.dismiss()
+            except Exception:
+                pass
+            self.srv_dialog = None
 
         def _delete_local():
             if getattr(self, 'srv_dialog', None):
@@ -11470,27 +12123,124 @@ class RestaurantApp(MDApp):
             header_box.add_widget(self._ui_wrap_label(f'Erreur serveur : {sync_err}', font_style='Caption', bold=True, theme_color='Custom', text_color=(0.82, 0.12, 0.12, 1), min_h=18))
         content.add_widget(header_box)
 
-        scroll = MDScrollView(size_hint_y=1, bar_width=dp(3))
-        lst = MDList(padding=[0, dp(2)], spacing=dp(4))
-        for item in data.get('items', []):
-            qty = FinancialEngine.to_decimal(item.get('qty', 0))
-            price = FinancialEngine.to_decimal(item.get('price', 0))
-            ib = MDBoxLayout(orientation='vertical', adaptive_height=True, padding=[dp(10), dp(8)], spacing=dp(3))
-            lbl_prod = self._ui_wrap_label(self.fix_text(item.get('name', '')), font_style='Subtitle1', bold=True, theme_color='Primary', min_h=22)
-            lbl_prod.max_lines = 2
-            ib.add_widget(lbl_prod)
-            note_s = str(item.get('note', '') or '').strip()
-            if note_s:
-                ib.add_widget(MDLabel(text=self.fix_text(f'Note : {note_s}'), theme_text_color='Custom', text_color=(0.6, 0.35, 0, 1), font_style='Caption', adaptive_height=True))
-            ib.add_widget(MDLabel(text=f'{FinancialEngine.format_qty(qty)} x {FinancialEngine.format_money(price)}', theme_text_color='Secondary', font_style='Body2', bold=True, adaptive_height=True))
-            lst.add_widget(ib)
-            lst.add_widget(MDSeparator(height=dp(1), color=(0.91, 0.92, 0.94, 1)))
-        if not data.get('items'):
-            ib = MDBoxLayout(orientation='vertical', adaptive_height=True, padding=[dp(10), dp(8)])
-            ib.add_widget(MDLabel(text=f"Montant : {FinancialEngine.format_money(data.get('amount', 0))}", font_style='Subtitle1', bold=True, theme_text_color='Primary', adaptive_height=True))
-            lst.add_widget(ib)
-        scroll.add_widget(lst)
-        content.add_widget(scroll)
+        rv_rows = []
+        raw_items = data.get('items', [])
+        if raw_items:
+            for item in raw_items:
+                qty = FinancialEngine.to_decimal(item.get('qty', 0))
+                price = FinancialEngine.to_decimal(item.get('price', 0))
+                note_s = str(item.get('note', '') or '').strip()
+                rv_rows.append({
+                    'item_title': self.fix_text(item.get('name', '')),
+                    'item_note': self.fix_text(f'Note : {note_s}') if note_s else '',
+                    'item_sub': f'{FinancialEngine.format_qty(qty)} x {FinancialEngine.format_money(price)}',
+                    'is_info': False,
+                })
+        else:
+            rv_rows.append({
+                'item_title': f"Montant : {FinancialEngine.format_money(data.get('amount', 0))}",
+                'item_note': '',
+                'item_sub': '',
+                'is_info': True,
+            })
+
+        class _PendingDetailsItemRow(RecycleDataViewBehavior, MDCard):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.orientation = 'vertical'
+                self.size_hint_y = None
+                self.height = dp(78)
+                self.radius = [10]
+                self.elevation = 0
+                self.line_width = 1
+                self.padding = [dp(10), dp(6), dp(10), dp(6)]
+                self.spacing = dp(2)
+
+                self.lbl_name = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_size='14.5sp',
+                    bold=True,
+                    theme_text_color='Primary',
+                    halign='left',
+                    valign='center',
+                    max_lines=2,
+                    shorten=True,
+                    shorten_from='right',
+                    size_hint_y=1,
+                )
+                self.lbl_name.bind(size=lambda inst, val: setattr(inst, 'text_size', val))
+
+                self.lbl_note = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_size='11.5sp',
+                    bold=True,
+                    theme_text_color='Custom',
+                    text_color=(0.6, 0.35, 0, 1),
+                    halign='left',
+                    valign='center',
+                    max_lines=1,
+                    shorten=True,
+                    size_hint_y=None,
+                    height=0,
+                    opacity=0,
+                )
+
+                self.lbl_sub = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_size='13sp',
+                    bold=True,
+                    theme_text_color='Secondary',
+                    halign='left',
+                    valign='center',
+                    max_lines=1,
+                    shorten=True,
+                    size_hint_y=None,
+                    height=dp(18),
+                )
+
+                self.add_widget(self.lbl_name)
+                self.add_widget(self.lbl_note)
+                self.add_widget(self.lbl_sub)
+
+            def refresh_view_attrs(self, rv, index, data):
+                self.index = index
+                is_info = bool(data.get('is_info', False))
+                sub_txt = data.get('item_sub', '')
+                note_txt = data.get('item_note', '')
+
+                self.lbl_name.text = data.get('item_title', '')
+                self.lbl_name.halign = 'center' if (is_info and not sub_txt) else 'left'
+
+                self.lbl_note.text = note_txt
+                self.lbl_note.height = dp(15) if note_txt else 0
+                self.lbl_note.opacity = 1 if note_txt else 0
+
+                self.lbl_sub.text = sub_txt
+                self.lbl_sub.height = dp(18) if sub_txt else 0
+                self.lbl_sub.opacity = 1 if sub_txt else 0
+
+                self.md_bg_color = (0.97, 0.98, 0.99, 1) if is_info else (1, 1, 1, 1)
+                self.line_color = (0.90, 0.91, 0.94, 1)
+                return super().refresh_view_attrs(rv, index, {})
+
+        rv_det = _SmoothRecycleView(size_hint=(1, 1))
+        lm_det = RecycleBoxLayout(
+            default_size=(None, dp(78)),
+            default_size_hint=(1, None),
+            size_hint_y=None,
+            orientation='vertical',
+            spacing=dp(5),
+            padding=[dp(2), dp(2)],
+        )
+        lm_det.bind(minimum_height=lm_det.setter('height'))
+        lm_det.viewclass = _PendingDetailsItemRow
+        rv_det.add_widget(lm_det)
+        rv_det.viewclass = _PendingDetailsItemRow
+        content.add_widget(rv_det)
+        self._preserve_rv_scroll_on_append(rv_det, rv_rows, reset=True)
 
         actions = MDBoxLayout(orientation='vertical', spacing=dp(8), size_hint=(1, None), adaptive_height=True, padding=[0, dp(4), 0, 0])
         if sync_err:
@@ -11520,6 +12270,15 @@ class RestaurantApp(MDApp):
         UrlRequest(url, on_success=_on_ok, on_failure=lambda r, e: self.notify('Erreur chargement détails', 'error'), on_error=lambda r, e: self.notify('Erreur connexion', 'error'))
 
     def show_server_transaction_details(self, header_data: dict, result: dict):
+        from kivy.uix.recycleboxlayout import RecycleBoxLayout
+
+        if getattr(self, 'srv_dialog', None):
+            try:
+                self.srv_dialog.dismiss()
+            except Exception:
+                pass
+            self.srv_dialog = None
+
         items = result.get('items', [])
         real_paid = result.get('paid_amount')
         if real_paid is None:
@@ -11615,30 +12374,136 @@ class RestaurantApp(MDApp):
                 header_box.add_widget(pay_row)
         content.add_widget(header_box)
 
-        scroll = MDScrollView(size_hint_y=1, bar_width=dp(3))
-        list_layout = MDList(padding=[0, dp(2)], spacing=dp(4))
+        rv_rows = []
         if items:
             for item in items:
                 qty = FinancialEngine.to_decimal(item.get('qty', 0))
                 price = FinancialEngine.to_decimal(item.get('price', 0))
                 total_line = FinancialEngine.quantize_money(qty * price)
-                item_box = MDBoxLayout(orientation='vertical', adaptive_height=True, padding=[dp(10), dp(8)], spacing=dp(3))
-                lbl_prod = self._ui_wrap_label(self.fix_text(item.get('name', '')), font_style='Subtitle1', bold=True, theme_color='Primary', min_h=22)
-                lbl_prod.max_lines = 2
-                item_box.add_widget(lbl_prod)
-                item_box.add_widget(MDLabel(text=f'{FinancialEngine.format_qty(qty)} x {FinancialEngine.format_money(price)} = {FinancialEngine.format_money(total_line)}', theme_text_color='Secondary', font_style='Body2', bold=True, adaptive_height=True))
-                list_layout.add_widget(item_box)
-                list_layout.add_widget(MDSeparator(height=dp(1), color=(0.91, 0.92, 0.94, 1)))
+                note_s = str(item.get('note', '') or '').strip()
+                rv_rows.append({
+                    'item_title': self.fix_text(item.get('name', '')),
+                    'item_note': self.fix_text(f'Note : {note_s}') if note_s else '',
+                    'item_sub': f'{FinancialEngine.format_qty(qty)} x {FinancialEngine.format_money(price)} = {FinancialEngine.format_money(total_line)}',
+                    'sub_color': [0.42, 0.46, 0.52, 1],
+                    'is_info': False,
+                })
         elif is_financial_op:
-            note_card = MDCard(orientation='horizontal', size_hint=(1, None), adaptive_height=True, radius=[10], elevation=0, md_bg_color=(0.96, 0.97, 0.98, 1), padding=[dp(12), dp(12)], spacing=dp(10))
-            note_card.add_widget(MDIcon(icon='note-text-outline', theme_text_color='Secondary', font_size='20sp', size_hint=(None, None), size=(dp(22), dp(22)), pos_hint={'center_y': 0.5}))
             note_txt = str(header_data.get('desc', '')).strip() or 'Opération financière (Caisse)'
-            note_card.add_widget(self._ui_wrap_label(self.fix_text(note_txt), font_style='Body2', bold=True, theme_color='Primary', min_h=20))
-            list_layout.add_widget(note_card)
+            rv_rows.append({
+                'item_title': self.fix_text(note_txt),
+                'item_note': '',
+                'item_sub': 'Opération financière',
+                'sub_color': [0.42, 0.46, 0.52, 1],
+                'is_info': True,
+            })
         else:
-            list_layout.add_widget(MDLabel(text='Aucun article', halign='center', theme_text_color='Hint', size_hint_y=None, height=dp(40)))
-        scroll.add_widget(list_layout)
-        content.add_widget(scroll)
+            rv_rows.append({
+                'item_title': 'Aucun article',
+                'item_note': '',
+                'item_sub': '',
+                'sub_color': [0.5, 0.5, 0.5, 1],
+                'is_info': True,
+            })
+
+        class _DetailsItemRow(RecycleDataViewBehavior, MDCard):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.orientation = 'vertical'
+                self.size_hint_y = None
+                self.height = dp(78)
+                self.radius = [10]
+                self.elevation = 0
+                self.line_width = 1
+                self.padding = [dp(10), dp(6), dp(10), dp(6)]
+                self.spacing = dp(2)
+
+                self.lbl_name = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_size='14.5sp',
+                    bold=True,
+                    theme_text_color='Primary',
+                    halign='left',
+                    valign='center',
+                    max_lines=2,
+                    shorten=True,
+                    shorten_from='right',
+                    size_hint_y=1,
+                )
+                self.lbl_name.bind(size=lambda inst, val: setattr(inst, 'text_size', val))
+
+                self.lbl_note = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_size='11.5sp',
+                    bold=True,
+                    theme_text_color='Custom',
+                    text_color=(0.6, 0.35, 0, 1),
+                    halign='left',
+                    valign='center',
+                    max_lines=1,
+                    shorten=True,
+                    size_hint_y=None,
+                    height=0,
+                    opacity=0,
+                )
+
+                self.lbl_sub = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_size='13sp',
+                    bold=True,
+                    theme_text_color='Custom',
+                    halign='left',
+                    valign='center',
+                    max_lines=1,
+                    shorten=True,
+                    size_hint_y=None,
+                    height=dp(18),
+                )
+
+                self.add_widget(self.lbl_name)
+                self.add_widget(self.lbl_note)
+                self.add_widget(self.lbl_sub)
+
+            def refresh_view_attrs(self, rv, index, data):
+                self.index = index
+                is_info = bool(data.get('is_info', False))
+                sub_txt = data.get('item_sub', '')
+                note_txt = data.get('item_note', '')
+
+                self.lbl_name.text = data.get('item_title', '')
+                self.lbl_name.halign = 'center' if (is_info and not sub_txt) else 'left'
+
+                self.lbl_note.text = note_txt
+                self.lbl_note.height = dp(15) if note_txt else 0
+                self.lbl_note.opacity = 1 if note_txt else 0
+
+                self.lbl_sub.text = sub_txt
+                self.lbl_sub.text_color = data.get('sub_color', [0.42, 0.46, 0.52, 1])
+                self.lbl_sub.height = dp(18) if sub_txt else 0
+                self.lbl_sub.opacity = 1 if sub_txt else 0
+
+                self.md_bg_color = (0.97, 0.98, 0.99, 1) if is_info else (1, 1, 1, 1)
+                self.line_color = (0.90, 0.91, 0.94, 1)
+                return super().refresh_view_attrs(rv, index, {})
+
+        rv_det = _SmoothRecycleView(size_hint=(1, 1))
+        lm_det = RecycleBoxLayout(
+            default_size=(None, dp(78)),
+            default_size_hint=(1, None),
+            size_hint_y=None,
+            orientation='vertical',
+            spacing=dp(5),
+            padding=[dp(2), dp(2)],
+        )
+        lm_det.bind(minimum_height=lm_det.setter('height'))
+        lm_det.viewclass = _DetailsItemRow
+        rv_det.add_widget(lm_det)
+        rv_det.viewclass = _DetailsItemRow
+        content.add_widget(rv_det)
+        self._preserve_rv_scroll_on_append(rv_det, rv_rows, reset=True)
 
         actions = MDBoxLayout(orientation='vertical', spacing=dp(8), size_hint=(1, None), adaptive_height=True, padding=[0, dp(4), 0, 0])
 
