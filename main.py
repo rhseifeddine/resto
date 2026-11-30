@@ -1289,12 +1289,15 @@ class NoMenuTextField(MDTextField):
 
 
 class SmartTextField(MDTextField):
+    _HARAKAT_RE = re.compile('[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed]')
 
     def __init__(self, **kwargs):
         kwargs['keyboard_suggestions'] = False
         kwargs.setdefault('font_name', 'ArabicFont')
         kwargs.setdefault('font_name_hint_text', 'ArabicFont')
         self._raw_text = str(kwargs.get('text', '') or '')
+        self._logical_cursor = len(self._raw_text)
+        self._expected_visual_col = None
         self._updating_display = False
         self._cursor_ev = None
         self.base_direction = 'ltr'
@@ -1302,45 +1305,238 @@ class SmartTextField(MDTextField):
         super().__init__(**kwargs)
         self.font_name = 'ArabicFont'
         self.font_name_hint_text = 'ArabicFont'
-        if self._raw_text:
+        if self._raw_text and not self.password:
             self._update_display()
+        elif self.password:
+            self._expected_visual_col = len(self._raw_text)
         Clock.schedule_once(self._sync_hint_position, 0)
 
-    def _apply_input_filter(self, substring: str, from_undo: bool = False) -> str:
+    def _apply_input_filter(self, substring: str, from_undo: bool = False, base_text: str = None, insert_pos: int = None) -> str:
         flt = getattr(self, 'input_filter', None)
         if not flt or not substring:
             return substring
         if callable(flt):
             return flt(substring, from_undo)
+        cur_text = self._raw_text if base_text is None else base_text
+        pos = len(cur_text) if insert_pos is None else insert_pos
         if flt == 'int':
-            allowed = '0123456789' if self._raw_text else '-0123456789'
-            return ''.join(ch for ch in substring if ch in allowed)
+            out = []
+            has_minus = '-' in cur_text
+            for idx, ch in enumerate(substring):
+                if ch in '0123456789':
+                    out.append(ch)
+                elif ch == '-' and pos == 0 and not has_minus and idx == 0 and not out:
+                    out.append(ch)
+                    has_minus = True
+            return ''.join(out)
         if flt == 'float':
             out = []
-            has_dot = '.' in self._raw_text
+            has_dot = '.' in cur_text
+            has_minus = '-' in cur_text
             for idx, ch in enumerate(substring):
                 if ch in '0123456789':
                     out.append(ch)
                 elif ch == '.' and not has_dot:
                     out.append(ch)
                     has_dot = True
-                elif ch == '-' and not self._raw_text and idx == 0 and not out:
+                elif ch == '-' and pos == 0 and not has_minus and idx == 0 and not out:
                     out.append(ch)
+                    has_minus = True
             return ''.join(out)
         return substring
+
+    @classmethod
+    def _clean_raw_map(cls, raw: str) -> tuple:
+        if not cls._HARAKAT_RE.search(raw):
+            return raw, None
+        clean_chars = []
+        clean_to_raw = []
+        for idx, ch in enumerate(raw):
+            if _INPUT_RESHAPER.reshape(ch):
+                clean_chars.append(ch)
+                clean_to_raw.append(idx)
+        clean_to_raw.append(len(raw))
+        return ''.join(clean_chars), clean_to_raw
+
+    @staticmethod
+    def _build_bidi_segments(clean_raw: str) -> tuple:
+        n = len(clean_raw)
+        if n == 0:
+            return False, []
+        base_rtl = False
+        for ch in clean_raw:
+            if ('\u0590' <= ch <= '\u08ff') or ('\ufb50' <= ch <= '\ufeff'):
+                base_rtl = True
+                break
+            if ('A' <= ch <= 'Z') or ('a' <= ch <= 'z'):
+                base_rtl = False
+                break
+
+        classes = []
+        for ch in clean_raw:
+            if ('A' <= ch <= 'Z') or ('a' <= ch <= 'z'):
+                classes.append('L')
+            elif '0' <= ch <= '9':
+                classes.append('EN')
+            elif ('\u0590' <= ch <= '\u08ff') or ('\ufb50' <= ch <= '\ufeff'):
+                classes.append('R')
+            else:
+                classes.append('N')
+
+        for i in range(n):
+            if classes[i] == 'N':
+                prev_c = classes[i - 1] if i > 0 else None
+                next_c = classes[i + 1] if i + 1 < n else None
+                if prev_c == 'L' and next_c == 'L':
+                    classes[i] = 'L'
+                elif clean_raw[i] in '.,/-:' and prev_c == 'EN' and next_c == 'EN':
+                    classes[i] = 'EN'
+
+        segments = []
+        i = 0
+        while i < n:
+            if classes[i] == 'L':
+                j = i + 1
+                while j < n and classes[j] == 'L':
+                    j += 1
+                segments.append(('LTR', i, j))
+                i = j
+            elif classes[i] == 'EN':
+                j = i + 1
+                while j < n and classes[j] == 'EN':
+                    j += 1
+                segments.append(('LTR', i, j))
+                i = j
+            else:
+                j = i + 1
+                while j < n and classes[j] in ('R', 'N'):
+                    j += 1
+                segments.append(('RTL', i, j))
+                i = j
+
+        ordered = list(reversed(segments)) if base_rtl else segments
+        placed = []
+        cur_v = 0
+        for kind, s, e in ordered:
+            seg_len = e - s
+            placed.append((kind, s, e, cur_v, cur_v + seg_len))
+            cur_v += seg_len
+        return base_rtl, placed
+
+    @classmethod
+    def _visual_to_logical(cls, v_idx: int, raw: str, visual_text: str) -> int:
+        if not raw:
+            return 0
+        v_idx = max(0, min(len(visual_text), int(v_idx)))
+        if not _AR_RAW_RE.search(raw):
+            return max(0, min(len(raw), v_idx))
+
+        v_clean = sum(1 for ch in visual_text[:v_idx] if ch != _AR_ANTI_LIGATURE)
+        clean_raw, clean_to_raw = cls._clean_raw_map(raw)
+        n = len(clean_raw)
+        if n == 0:
+            return 0
+        v_clean = max(0, min(n, v_clean))
+
+        _, placed = cls._build_bidi_segments(clean_raw)
+        l_clean = n
+        for kind, s, e, vs, ve in placed:
+            if vs <= v_clean <= ve:
+                if kind == 'LTR':
+                    if v_clean == vs and vs > 0:
+                        continue
+                    l_clean = s + (v_clean - vs)
+                else:
+                    l_clean = e - (v_clean - vs)
+                break
+
+        l_clean = max(0, min(n, l_clean))
+        return clean_to_raw[l_clean] if clean_to_raw is not None else l_clean
+
+    @classmethod
+    def _logical_to_visual(cls, l_idx: int, raw: str, visual_text: str) -> int:
+        if not raw or not visual_text:
+            return 0
+        l_idx = max(0, min(len(raw), int(l_idx)))
+        if not _AR_RAW_RE.search(raw):
+            return max(0, min(len(visual_text), l_idx))
+
+        clean_raw, clean_to_raw = cls._clean_raw_map(raw)
+        n = len(clean_raw)
+        if n == 0:
+            return 0
+        if clean_to_raw is not None:
+            l_clean = 0
+            for ci, r_pos in enumerate(clean_to_raw):
+                if r_pos <= l_idx:
+                    l_clean = ci
+                else:
+                    break
+            l_clean = min(n, l_clean)
+        else:
+            l_clean = l_idx
+
+        _, placed = cls._build_bidi_segments(clean_raw)
+        v_clean = 0
+        if l_clean == 0:
+            for kind, s, e, vs, ve in placed:
+                if s == 0:
+                    v_clean = ve if kind == 'RTL' else vs
+                    break
+        else:
+            target_c = l_clean - 1
+            for kind, s, e, vs, ve in placed:
+                if s <= target_c < e:
+                    v_clean = (vs + (l_clean - s)) if kind == 'LTR' else (vs + (e - l_clean))
+                    break
+
+        if _AR_ANTI_LIGATURE not in visual_text:
+            return max(0, min(len(visual_text), v_clean))
+
+        count = 0
+        for idx, ch in enumerate(visual_text):
+            if count >= v_clean:
+                return idx
+            if ch != _AR_ANTI_LIGATURE:
+                count += 1
+        return len(visual_text)
+
+    def _sync_logical_cursor_from_widget(self):
+        if self._cursor_ev is not None:
+            return
+        cur_v = self.cursor_index()
+        if self._expected_visual_col is not None and cur_v == self._expected_visual_col:
+            return
+        if self._expected_visual_col is None and not self.focus:
+            return
+        self._logical_cursor = self._visual_to_logical(cur_v, self._raw_text, self.text or '')
+
+    def _get_logical_selection_range(self):
+        if not getattr(self, 'selection_text', ''):
+            return None
+        s_from = self.selection_from
+        s_to = self.selection_to
+        if s_from == s_to:
+            return None
+        v_a = min(s_from, s_to)
+        v_b = max(s_from, s_to)
+        if v_a == 0 and v_b >= len(self.text):
+            return 0, len(self._raw_text)
+        l_a = self._visual_to_logical(v_a, self._raw_text, self.text or '')
+        l_b = self._visual_to_logical(v_b, self._raw_text, self.text or '')
+        return min(l_a, l_b), max(l_a, l_b)
 
     def set_raw_value(self, value: str):
         raw = str(value or '')
         if not self.password and getattr(self, 'input_filter', None):
-            prev = self._raw_text
-            self._raw_text = ''
-            raw = self._apply_input_filter(raw, False)
-            self._raw_text = prev
+            raw = self._apply_input_filter(raw, False, base_text='', insert_pos=0)
         self._raw_text = raw
+        self._logical_cursor = len(self._raw_text)
         if self.password:
             self._updating_display = True
             try:
                 self.text = self._raw_text
+                self._expected_visual_col = len(self.text)
             finally:
                 self._updating_display = False
             Clock.schedule_once(self._sync_hint_position, 0)
@@ -1349,24 +1545,65 @@ class SmartTextField(MDTextField):
 
     def insert_text(self, substring, from_undo=False):
         if self.password:
-            self._raw_text += substring
             super().insert_text(substring, from_undo=from_undo)
+            self._raw_text = self.text or ''
+            self._logical_cursor = self.cursor_index()
+            self._expected_visual_col = self._logical_cursor
             return
-        filtered = self._apply_input_filter(substring, from_undo)
+        if not substring:
+            return
+        sel = self._get_logical_selection_range()
+        if sel is not None:
+            lo, hi = sel
+            base = self._raw_text[:lo] + self._raw_text[hi:]
+            pos = lo
+            self.cancel_selection()
+        else:
+            self._sync_logical_cursor_from_widget()
+            pos = max(0, min(len(self._raw_text), self._logical_cursor))
+            base = self._raw_text
+
+        filtered = self._apply_input_filter(substring, from_undo, base_text=base, insert_pos=pos)
         if not filtered:
+            if sel is not None:
+                self._raw_text = base
+                self._logical_cursor = pos
+                self._update_display()
             return
-        self._raw_text += filtered
+        self._raw_text = base[:pos] + filtered + base[pos:]
+        self._logical_cursor = pos + len(filtered)
         self._update_display()
 
     def do_backspace(self, from_undo=False, mode='bkspc'):
         if self.password:
-            if self._raw_text:
-                self._raw_text = self._raw_text[:-1]
             super().do_backspace(from_undo=from_undo, mode=mode)
+            self._raw_text = self.text or ''
+            self._logical_cursor = self.cursor_index()
+            self._expected_visual_col = self._logical_cursor
             return
         if not self._raw_text:
             return
-        self._raw_text = self._raw_text[:-1]
+        sel = self._get_logical_selection_range()
+        if sel is not None:
+            lo, hi = sel
+            self.cancel_selection()
+            self._raw_text = self._raw_text[:lo] + self._raw_text[hi:]
+            self._logical_cursor = lo
+            self._update_display()
+            return
+
+        self._sync_logical_cursor_from_widget()
+        pos = max(0, min(len(self._raw_text), self._logical_cursor))
+        if mode == 'del':
+            if pos >= len(self._raw_text):
+                return
+            self._raw_text = self._raw_text[:pos] + self._raw_text[pos + 1:]
+            self._logical_cursor = pos
+        else:
+            if pos <= 0:
+                return
+            self._raw_text = self._raw_text[:pos - 1] + self._raw_text[pos:]
+            self._logical_cursor = pos - 1
         self._update_display()
 
     def _update_display(self):
@@ -1376,10 +1613,18 @@ class SmartTextField(MDTextField):
             self._update_alignment(self._raw_text)
         finally:
             self._updating_display = False
+        target_v = self._logical_to_visual(self._logical_cursor, self._raw_text, self.text)
+        self._expected_visual_col = target_v
         if self._cursor_ev:
             self._cursor_ev.cancel()
-        self._cursor_ev = Clock.schedule_once(self._set_cursor_to_end, 0)
+        self._cursor_ev = Clock.schedule_once(lambda dt, tv=target_v: self._apply_visual_cursor(tv), 0)
         Clock.schedule_once(self._sync_hint_position, 0)
+
+    def _apply_visual_cursor(self, target_v: int):
+        self._cursor_ev = None
+        safe_v = max(0, min(len(self.text), int(target_v)))
+        self._expected_visual_col = safe_v
+        self.cursor = self.get_cursor_from_index(safe_v)
 
     def _sync_hint_position(self, dt=0):
         if self.text and not self.focus:
@@ -1402,7 +1647,9 @@ class SmartTextField(MDTextField):
 
     def _set_cursor_to_end(self, dt):
         self._cursor_ev = None
-        self.cursor = (len(self.text), 0)
+        target_v = self._logical_to_visual(len(self._raw_text), self._raw_text, self.text)
+        self._expected_visual_col = target_v
+        self.cursor = self.get_cursor_from_index(target_v)
 
     def _update_alignment(self, text: str):
         if not text:
@@ -1412,6 +1659,15 @@ class SmartTextField(MDTextField):
         has_arabic = bool(_AR_RAW_RE.search(text))
         self.halign = 'right' if has_arabic else 'left'
         self.base_direction = 'rtl' if has_arabic else 'ltr'
+
+    def on_password(self, instance, value):
+        parent_on_pw = getattr(super(), 'on_password', None)
+        if callable(parent_on_pw):
+            parent_on_pw(instance, value)
+        if not value:
+            self._raw_text = self.text or ''
+            self._logical_cursor = self.cursor_index()
+            self._expected_visual_col = self._logical_cursor
 
     def get_value(self) -> str:
         if self.password:
@@ -1431,9 +1687,12 @@ class SmartTextField(MDTextField):
             return
         if self.password:
             self._raw_text = value or ''
+            self._logical_cursor = len(self._raw_text)
             return
         if value == '' and self._raw_text != '':
             self._raw_text = ''
+            self._logical_cursor = 0
+            self._expected_visual_col = 0
             self._update_alignment('')
 
 
@@ -1980,7 +2239,21 @@ class TableRecycleView(_SmoothRecycleView):
 
 
 class HistoryRecycleView(_SmoothRecycleView):
-    pass
+    def on_scroll_y(self, instance, value):
+        if getattr(self, '_restoring_scroll', False):
+            return
+        app = MDApp.get_running_app()
+        if not app:
+            return
+        if value <= 0.15 and not self.loading_lock and len(self.data) >= 15:
+            if self is getattr(app, 'rv_history', None):
+                if not getattr(app, 'is_loading_more_history', False) and getattr(app, 'history_page_offset', 0) < len(getattr(app, 'history_list_source', [])):
+                    self.loading_lock = True
+                    app.load_more_history()
+            elif self is getattr(app, 'rv_entity_history', None):
+                if not getattr(app, 'is_loading_more_eh', False) and getattr(app, 'eh_page_offset', 0) < len(getattr(app, 'eh_list_source', [])):
+                    self.loading_lock = True
+                    app.load_more_entity_history()
 
 
 class MgmtEntityRecycleView(_SmoothRecycleView):
@@ -2314,6 +2587,17 @@ class RestaurantApp(MDApp):
         self.current_history_filter = 'ALL'
         self.admin_start_date = datetime.now().strftime('%Y-%m-%d')
         self.admin_end_date = self.admin_start_date
+
+        self.history_list_source = []
+        self.history_page_offset = 0
+        self.is_loading_more_history = False
+        self._history_seq = 0
+        self._history_local_rows = []
+
+        self.eh_list_source = []
+        self.eh_page_offset = 0
+        self.is_loading_more_eh = False
+        self._eh_seq = 0
 
         self.offline_store = None
         self.cache_store = None
@@ -3198,17 +3482,44 @@ class RestaurantApp(MDApp):
         lm = getattr(rv, 'layout_manager', None)
         cols = max(1, int(getattr(lm, 'cols', 1) or 1)) if lm else 1
 
+        prev_h_cb = getattr(rv, '_pending_h_cb', None)
+        if prev_h_cb and lm:
+            try:
+                lm.unbind(height=prev_h_cb)
+            except Exception:
+                pass
+            rv._pending_h_cb = None
+
+        def _get_pad_y(layout_mgr) -> float:
+            if not layout_mgr:
+                return 0.0
+            pad = list(getattr(layout_mgr, 'padding', None) or [0, 0, 0, 0])
+            if len(pad) >= 4:
+                return float(pad[1]) + float(pad[3])
+            if len(pad) >= 2:
+                return float(pad[1]) * 2.0
+            if len(pad) == 1:
+                return float(pad[0]) * 2.0
+            return 0.0
+
+        def _get_sp_y(layout_mgr) -> float:
+            if not layout_mgr:
+                return 0.0
+            sp = getattr(layout_mgr, 'spacing', 0)
+            if isinstance(sp, (list, tuple)):
+                return float(sp[1] if len(sp) > 1 else (sp[0] if sp else 0))
+            return float(sp or 0)
+
         def _calc_h(n: int) -> float:
             if not lm:
                 return float(n * dp(88))
             item_h = float(lm.default_size[1] or dp(88))
-            sp_y = lm.spacing[1] if isinstance(lm.spacing, (list, tuple)) else float(lm.spacing or 0)
-            pad = lm.padding or [0, 0, 0, 0]
-            pad_y = float(pad[1]) + float(pad[3]) if len(pad) >= 4 else 0.0
+            sp_y = _get_sp_y(lm)
+            pad_y = _get_pad_y(lm)
             rows = (n + cols - 1) // cols
             if rows <= 0:
                 return pad_y
-            return pad_y + rows * item_h + max(0, rows - 1) * float(sp_y)
+            return pad_y + rows * item_h + max(0, rows - 1) * sp_y
 
         if reset:
             rv._restoring_scroll = True
@@ -3231,6 +3542,8 @@ class RestaurantApp(MDApp):
                 eff = getattr(rv, 'effect_y', None)
                 if eff is not None:
                     eff.velocity = 0.0
+                    if hasattr(eff, 'overscroll'):
+                        eff.overscroll = 0.0
                     eff.min = -scrollable_h
                     eff.max = 0.0
                     eff.value = -scrollable_h
@@ -3260,42 +3573,73 @@ class RestaurantApp(MDApp):
         dist_from_top = (1.0 - old_sy) * max(0.0, old_h - vp_h)
 
         rv._restoring_scroll = True
-        rv.data.extend(new_data)
-        est_new_h = _calc_h(len(rv.data))
-        rv.refresh_from_data()
 
         def _apply_exact_scroll(*_):
             if getattr(rv, '_scroll_gen', 0) != gen:
                 return
             cur_vp_h = max(1.0, float(rv.height))
             cur_lm = getattr(rv, 'layout_manager', None)
-            actual_h = float(cur_lm.height) if (cur_lm and getattr(cur_lm, 'height', 0) > old_h) else est_new_h
+            lm_h = float(getattr(cur_lm, 'height', 0) or 0) if cur_lm else 0.0
+            actual_h = lm_h if lm_h > old_h else est_new_h
+            eff = getattr(rv, 'effect_y', None)
             if actual_h <= cur_vp_h:
                 target_sy = 1.0
-                if getattr(rv, 'effect_y', None):
-                    rv.effect_y.min = 0.0
-                    rv.effect_y.max = 0.0
-                    rv.effect_y.value = 0.0
-                    rv.effect_y.velocity = 0.0
+                if eff is not None:
+                    eff.min = 0.0
+                    eff.max = 0.0
+                    eff.value = 0.0
+                    eff.velocity = 0.0
+                    if hasattr(eff, 'overscroll'):
+                        eff.overscroll = 0.0
             else:
                 scrollable_h = max(1.0, actual_h - cur_vp_h)
                 clamped_dist = max(0.0, min(scrollable_h, dist_from_top))
                 target_sy = max(0.0, min(1.0, 1.0 - (clamped_dist / scrollable_h)))
                 target_eff = -target_sy * scrollable_h
-                if getattr(rv, 'effect_y', None):
-                    rv.effect_y.min = -scrollable_h
-                    rv.effect_y.max = 0.0
-                    rv.effect_y.value = target_eff
-            rv.scroll_y = target_sy
+                if eff is not None:
+                    if hasattr(eff, 'overscroll'):
+                        eff.overscroll = 0.0
+                    if old_sy <= 0.01:
+                        eff.velocity = 0.0
+                    eff.min = -scrollable_h
+                    eff.max = 0.0
+                    eff.value = target_eff
+            if lm_h >= actual_h - 1.0 or actual_h <= cur_vp_h:
+                rv.scroll_y = target_sy
+
+        def _on_lm_height(inst, val):
+            if getattr(rv, '_scroll_gen', 0) != gen:
+                try:
+                    inst.unbind(height=_on_lm_height)
+                except Exception:
+                    pass
+                return
+            if float(val or 0) > old_h:
+                _apply_exact_scroll()
+
+        if lm is not None:
+            rv._pending_h_cb = _on_lm_height
+            lm.bind(height=_on_lm_height)
+
+        rv.data.extend(new_data)
+        est_new_h = _calc_h(len(rv.data))
+        rv.refresh_from_data()
 
         def _release_scroll_lock(*_):
             if getattr(rv, '_scroll_gen', 0) != gen:
                 return
+            if lm is not None and getattr(rv, '_pending_h_cb', None) is _on_lm_height:
+                try:
+                    lm.unbind(height=_on_lm_height)
+                except Exception:
+                    pass
+                rv._pending_h_cb = None
+            _apply_exact_scroll()
             rv._restoring_scroll = False
             rv.loading_lock = False
 
         Clock.schedule_once(_apply_exact_scroll, 0)
-        Clock.schedule_once(_release_scroll_lock, 0.02)
+        Clock.schedule_once(_release_scroll_lock, 0.04)
 
     def build(self):
         Builder.load_string(KV_BUILDER)
@@ -3879,7 +4223,11 @@ class RestaurantApp(MDApp):
             return
 
         Clock.schedule_once(lambda dt: setattr(self.online_act_btn, 'text', 'Envoi de la demande...'), 0)
-        msg = f"📱 **Demande d'activation - MagPro Resto**\n\n💻 **ID Appareil:** `{device_id}`"
+        msg = (
+            f"📱 *Demande d'activation - {APP_NAME}*\n\n"
+            f"🏷 *Version :* `v{APP_VERSION}`\n"
+            f"💻 *ID Appareil :* `{device_id}`"
+        )
         reply_markup = {
             'inline_keyboard': [
                 [{'text': '✅ Activer', 'callback_data': f'ACT_OK|RESTO|{device_id}'}],
@@ -3924,19 +4272,57 @@ class RestaurantApp(MDApp):
                                 cb_id = cb.get('id')
                                 msg_id = cb.get('message', {}).get('message_id')
                                 if parts[0] == 'ACT_OK':
-                                    requests.post(f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery', json={'callback_query_id': cb_id, 'text': 'Activé ✅'})
-                                    requests.post(f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText', json={'chat_id': TELEGRAM_ADMIN_ID, 'message_id': msg_id, 'text': msg + '\n\n✅ **Statut : Activé**', 'parse_mode': 'Markdown'})
+                                    requests.post(
+                                        f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery',
+                                        json={'callback_query_id': cb_id, 'text': 'Application activée ✅'},
+                                    )
+                                    requests.post(
+                                        f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText',
+                                        json={
+                                            'chat_id': TELEGRAM_ADMIN_ID,
+                                            'message_id': msg_id,
+                                            'text': msg + '\n\n✅ *Statut : Activée avec succès*',
+                                            'parse_mode': 'Markdown',
+                                        },
+                                    )
                                     Clock.schedule_once(lambda dt: self._apply_online_activation_ui(expected_key), 0)
                                     return
                                 if parts[0] == 'ACT_NO':
-                                    requests.post(f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery', json={'callback_query_id': cb_id, 'text': 'Refusé ❌'})
-                                    requests.post(f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText', json={'chat_id': TELEGRAM_ADMIN_ID, 'message_id': msg_id, 'text': msg + '\n\n❌ **Statut : Refusé**', 'parse_mode': 'Markdown'})
+                                    requests.post(
+                                        f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery',
+                                        json={'callback_query_id': cb_id, 'text': 'Demande refusée ❌'},
+                                    )
+                                    requests.post(
+                                        f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText',
+                                        json={
+                                            'chat_id': TELEGRAM_ADMIN_ID,
+                                            'message_id': msg_id,
+                                            'text': msg + '\n\n❌ *Statut : Demande refusée*',
+                                            'parse_mode': 'Markdown',
+                                        },
+                                    )
                                     _reset_btn("Demande refusée par l'administrateur.")
                                     return
                         message = result.get('message', {})
                         txt = str(message.get('text', '')).strip().lower()
                         chat_id = str(message.get('chat', {}).get('id', ''))
                         if chat_id == str(TELEGRAM_ADMIN_ID) and txt == expected_key:
+                            try:
+                                requests.post(
+                                    f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage',
+                                    json={
+                                        'chat_id': TELEGRAM_ADMIN_ID,
+                                        'text': (
+                                            f"✅ *Application activée avec succès !*\n\n"
+                                            f"📱 *Application :* {APP_NAME} (`v{APP_VERSION}`)\n"
+                                            f"💻 *ID Appareil :* `{device_id}`"
+                                        ),
+                                        'parse_mode': 'Markdown',
+                                    },
+                                    timeout=10,
+                                )
+                            except Exception:
+                                pass
                             Clock.schedule_once(lambda dt: self._apply_online_activation_ui(expected_key), 0)
                             return
             except Exception:
@@ -4005,6 +4391,11 @@ class RestaurantApp(MDApp):
         self.tv_display_enabled = False
         self._tracking_config_fetched = False
         self._last_tables_sig = None
+
+        if hasattr(self, 'btn_tables_tv') and self.btn_tables_tv:
+            self.btn_tables_tv.size = (0, 0)
+            self.btn_tables_tv.opacity = 0
+            self.btn_tables_tv.disabled = True
 
         store_name = self.fix_text(active_srv.get('name', 'Restaurant'))
         if hasattr(self, 'lbl_dash_store_name') and self.lbl_dash_store_name:
@@ -4972,7 +5363,7 @@ class RestaurantApp(MDApp):
 
     @mainthread
     def _update_store_status_ui(self, index: int, is_online: bool):
-        if getattr(self, 'dialog_select_resto', None):
+        if getattr(self, 'dialog_select_resto', None) and self.dialog_select_resto.parent:
             self.store_online_flags[index] = is_online
             icon_w = self.store_status_icons.get(index)
             lbl_w = self.store_status_labels.get(index)
@@ -5471,7 +5862,7 @@ class RestaurantApp(MDApp):
                     continue
 
             def _apply(dt):
-                if not getattr(self, 'dialog_restaurants', None):
+                if not getattr(self, 'dialog_restaurants', None) or not self.dialog_restaurants.parent:
                     return
                 ic = self.mgr_status_icons.get(idx)
                 lb = self.mgr_status_labels.get(idx)
@@ -6669,18 +7060,18 @@ class RestaurantApp(MDApp):
             new_tracking = bool(res_dict.get('order_tracking_enabled', False))
             new_tv = bool(res_dict.get('tv_display_enabled', new_tracking)) if 'tv_display_enabled' in res_dict else new_tracking
             changed = (self.order_tracking_enabled != new_tracking) or (self.tv_display_enabled != new_tv)
+            self.order_tracking_enabled = new_tracking
+            self.tv_display_enabled = new_tv
+            if hasattr(self, 'btn_tables_tv') and self.btn_tables_tv:
+                if new_tracking:
+                    self.btn_tables_tv.size = (dp(38), dp(38))
+                    self.btn_tables_tv.opacity = 1
+                    self.btn_tables_tv.disabled = False
+                else:
+                    self.btn_tables_tv.size = (0, 0)
+                    self.btn_tables_tv.opacity = 0
+                    self.btn_tables_tv.disabled = True
             if changed:
-                self.order_tracking_enabled = new_tracking
-                self.tv_display_enabled = new_tv
-                if hasattr(self, 'btn_tables_tv'):
-                    if new_tracking:
-                        self.btn_tables_tv.size = (dp(38), dp(38))
-                        self.btn_tables_tv.opacity = 1
-                        self.btn_tables_tv.disabled = False
-                    else:
-                        self.btn_tables_tv.size = (0, 0)
-                        self.btn_tables_tv.opacity = 0
-                        self.btn_tables_tv.disabled = True
                 self._last_tables_sig = None
                 if self.cache_store.exists('tables'):
                     self.update_tables(None, self.cache_store.get('tables')['data'])
@@ -7796,18 +8187,80 @@ class RestaurantApp(MDApp):
 
         self._append_order_batch(rv_data, missing_images, reset, batch_len, seq, replace_in_place)
 
+    def _replace_rv_data_preserve_scroll(self, rv, new_data: list):
+        if not rv:
+            return
+        rv._scroll_gen = getattr(rv, '_scroll_gen', 0) + 1
+        gen = rv._scroll_gen
+
+        lm = getattr(rv, 'layout_manager', None)
+        prev_h_cb = getattr(rv, '_pending_h_cb', None)
+        if prev_h_cb and lm:
+            try:
+                lm.unbind(height=prev_h_cb)
+            except Exception:
+                pass
+            rv._pending_h_cb = None
+
+        prev_sy = max(0.0, min(1.0, float(getattr(rv, 'scroll_y', 1.0))))
+        rv._restoring_scroll = True
+        rv.loading_lock = True
+        rv.data = new_data
+        rv.refresh_from_data()
+
+        def _apply_scroll(*_):
+            if getattr(rv, '_scroll_gen', 0) != gen:
+                return
+            vp_h = max(1.0, float(rv.height))
+            cur_lm = getattr(rv, 'layout_manager', None)
+            content_h = 0.0
+            if cur_lm is not None:
+                content_h = max(
+                    float(getattr(cur_lm, 'height', 0) or 0),
+                    float(getattr(cur_lm, 'minimum_height', 0) or 0),
+                )
+            eff = getattr(rv, 'effect_y', None)
+            if content_h <= vp_h:
+                target_sy = 1.0
+                if eff is not None:
+                    eff.velocity = 0.0
+                    if hasattr(eff, 'overscroll'):
+                        eff.overscroll = 0.0
+                    eff.min = 0.0
+                    eff.max = 0.0
+                    eff.value = 0.0
+            else:
+                scrollable_h = max(1.0, content_h - vp_h)
+                target_sy = prev_sy
+                if eff is not None:
+                    eff.velocity = 0.0
+                    if hasattr(eff, 'overscroll'):
+                        eff.overscroll = 0.0
+                    eff.min = -scrollable_h
+                    eff.max = 0.0
+                    eff.value = -target_sy * scrollable_h
+            rv.scroll_y = target_sy
+            if hasattr(rv, 'refresh_from_viewport'):
+                rv.refresh_from_viewport()
+
+        def _release_lock(*_):
+            if getattr(rv, '_scroll_gen', 0) != gen:
+                return
+            _apply_scroll()
+            rv._restoring_scroll = False
+            rv.loading_lock = False
+
+        Clock.schedule_once(_apply_scroll, 0)
+        Clock.schedule_once(_release_lock, 0.05)
+
     @mainthread
     def _append_order_batch(self, new_data: list, missing_images: list, reset: bool, consumed_len: int, seq: int, replace_in_place: bool):
         if seq != getattr(self, '_order_filter_seq', 0) or not getattr(self, 'rv_products', None):
             self.is_loading_more_order = False
             return
         if replace_in_place:
-            prev_y = max(0.0, min(1.0, float(getattr(self.rv_products, 'scroll_y', 1.0))))
             self.order_page_offset = consumed_len
-            self.rv_products.data = new_data
-            self.rv_products.refresh_from_data()
-            Clock.schedule_once(lambda dt: setattr(self.rv_products, 'scroll_y', prev_y), 0)
-            self.rv_products.loading_lock = False
+            self._replace_rv_data_preserve_scroll(self.rv_products, new_data)
         else:
             self.order_page_offset = consumed_len if reset else (self.order_page_offset + consumed_len)
             self._preserve_rv_scroll_on_append(self.rv_products, new_data, reset=reset)
@@ -8900,7 +9353,7 @@ class RestaurantApp(MDApp):
             and not self.offline_store.get(k).get('sync_error')
         ]
         if not keys:
-            if getattr(self, 'dialog_pending', None):
+            if getattr(self, 'dialog_pending', None) and self.dialog_pending.parent:
                 self.refresh_pending_dialog_content()
             self._reset_notification_state(0)
             return
@@ -8921,7 +9374,7 @@ class RestaurantApp(MDApp):
 
         if not pending_keys:
             self.is_syncing_offline = False
-            if getattr(self, 'dialog_pending', None):
+            if getattr(self, 'dialog_pending', None) and self.dialog_pending.parent:
                 self.refresh_pending_dialog_content()
                 if not [k for k in self.offline_store.keys() if not self.offline_store.get(k).get('synced', False)]:
                     self.dialog_pending.dismiss()
@@ -8975,7 +9428,7 @@ class RestaurantApp(MDApp):
                             item_entry['sync_timestamp'] = time.time()
                             item_entry.pop('sync_error', None)
                             self.offline_store.put(key, **item_entry)
-                        if getattr(self, 'dialog_pending', None):
+                        if getattr(self, 'dialog_pending', None) and self.dialog_pending.parent:
                             self.refresh_pending_dialog_content()
                         self.notify('Synchronisation effectuée ✅', 'success')
                         self._sync_next_offline_item(remaining_keys)
@@ -9390,12 +9843,8 @@ class RestaurantApp(MDApp):
             self.is_loading_more_manage = False
             return
         if replace_in_place:
-            prev_y = max(0.0, min(1.0, float(getattr(self.rv_manage_products, 'scroll_y', 1.0))))
             self.manage_page_offset = consumed_len
-            self.rv_manage_products.data = new_data
-            self.rv_manage_products.refresh_from_data()
-            Clock.schedule_once(lambda dt: setattr(self.rv_manage_products, 'scroll_y', prev_y), 0)
-            self.rv_manage_products.loading_lock = False
+            self._replace_rv_data_preserve_scroll(self.rv_manage_products, new_data)
         else:
             self.manage_page_offset = consumed_len if reset else (self.manage_page_offset + consumed_len)
             self._preserve_rv_scroll_on_append(self.rv_manage_products, new_data, reset=reset)
@@ -10338,9 +10787,26 @@ class RestaurantApp(MDApp):
             else:
                 self.btn_exp_filter.md_bg_color = (0, 0.55, 0.8, 1)
                 self.lbl_exp_filter.text = f'FILTRE : {code}'
-        self.fetch_expenses_list()
+
+        cache = getattr(self, '_exp_raw_cache', None)
+        if cache and cache.get('start') == self.expense_start_date and cache.get('end') == self.expense_end_date:
+            self._exp_seq = getattr(self, '_exp_seq', 0) + 1
+            seq = self._exp_seq
+            self.exp_list_source = []
+            self.exp_page_offset = 0
+            self.is_loading_more_exp = False
+            if getattr(self, 'rv_expenses', None):
+                self.rv_expenses.loading_lock = False
+            threading.Thread(
+                target=self._prepare_expenses_worker,
+                args=(cache.get('data', []), code, seq),
+                daemon=True,
+            ).start()
+        else:
+            self.fetch_expenses_list()
 
     def open_expense_history_dialog(self, instance=None):
+        from kivy.graphics import Color, RoundedRectangle
         from kivy.uix.recycleboxlayout import RecycleBoxLayout
 
         if getattr(self, 'expense_dialog', None):
@@ -10354,6 +10820,266 @@ class RestaurantApp(MDApp):
         self.expense_start_date = today_str
         self.expense_end_date = today_str
         self.current_exp_category = FAM_ALL
+        self._exp_raw_cache = None
+        self.exp_list_source = []
+        self.exp_page_offset = 0
+        self.is_loading_more_exp = False
+        self._exp_seq = getattr(self, '_exp_seq', 0) + 1
+
+        class _ExpenseRecycleItem(RecycleDataViewBehavior, MDCard):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.orientation = 'horizontal'
+                self.size_hint_y = None
+                self.height = dp(96)
+                self.padding = [dp(10), dp(10)]
+                self.spacing = dp(10)
+                self.radius = [12]
+                self.elevation = 0
+                self.md_bg_color = (1, 1, 1, 1)
+                self.line_color = (0.89, 0.91, 0.94, 1)
+                self.line_width = 1
+                self.raw_data = None
+                self.is_info = False
+
+                self.icon_badge = MDFloatLayout(
+                    size_hint=(None, None),
+                    size=(dp(40), dp(40)),
+                    pos_hint={'center_y': 0.5},
+                )
+                with self.icon_badge.canvas.before:
+                    self._badge_bg_color = Color(0.94, 0.95, 0.97, 1)
+                    self._badge_rect = RoundedRectangle(pos=self.icon_badge.pos, size=self.icon_badge.size, radius=[dp(20)])
+
+                def _sync_badge(inst, val):
+                    self._badge_rect.pos = inst.pos
+                    self._badge_rect.size = inst.size
+
+                self.icon_badge.bind(pos=_sync_badge, size=_sync_badge)
+
+                self.ico_cat = MDIcon(
+                    icon='cash-minus',
+                    theme_text_color='Custom',
+                    text_color=(0.80, 0.14, 0.14, 1),
+                    font_size='22sp',
+                    size_hint=(None, None),
+                    size=(dp(24), dp(24)),
+                    halign='center',
+                    valign='middle',
+                    pos_hint={'center_x': 0.5, 'center_y': 0.5},
+                )
+                self.icon_badge.add_widget(self.ico_cat)
+                self.add_widget(self.icon_badge)
+
+                info_box = MDBoxLayout(
+                    orientation='vertical',
+                    size_hint_x=1,
+                    size_hint_y=1,
+                    spacing=dp(2),
+                )
+                top_row = MDBoxLayout(
+                    orientation='horizontal',
+                    size_hint_y=None,
+                    height=dp(22),
+                    spacing=dp(6),
+                )
+                self.lbl_cat = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_style='Subtitle2',
+                    bold=True,
+                    theme_text_color='Primary',
+                    halign='left',
+                    valign='middle',
+                    max_lines=1,
+                    shorten=True,
+                    shorten_from='right',
+                    size_hint_x=0.56,
+                )
+                self.lbl_cat.bind(size=lambda inst, val: setattr(inst, 'text_size', val))
+
+                self.lbl_amt = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_style='Subtitle2',
+                    bold=True,
+                    theme_text_color='Custom',
+                    text_color=(0.82, 0.12, 0.12, 1),
+                    halign='right',
+                    valign='middle',
+                    max_lines=1,
+                    size_hint_x=0.44,
+                )
+                self.lbl_amt.bind(size=lambda inst, val: setattr(inst, 'text_size', val))
+                top_row.add_widget(self.lbl_cat)
+                top_row.add_widget(self.lbl_amt)
+                info_box.add_widget(top_row)
+
+                self.lbl_desc = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_style='Caption',
+                    theme_text_color='Secondary',
+                    halign='left',
+                    valign='center',
+                    max_lines=2,
+                    shorten=True,
+                    shorten_from='right',
+                    size_hint_y=1,
+                )
+                self.lbl_desc.bind(size=lambda inst, val: setattr(inst, 'text_size', val))
+                info_box.add_widget(self.lbl_desc)
+
+                self.lbl_meta = MDLabel(
+                    text='',
+                    font_name='ArabicFont',
+                    font_style='Caption',
+                    theme_text_color='Hint',
+                    halign='left',
+                    valign='middle',
+                    max_lines=1,
+                    shorten=True,
+                    shorten_from='right',
+                    size_hint_y=None,
+                    height=dp(16),
+                )
+                self.lbl_meta.bind(size=lambda inst, val: setattr(inst, 'text_size', val))
+                info_box.add_widget(self.lbl_meta)
+                self.add_widget(info_box)
+
+                self.acts_box = MDBoxLayout(
+                    orientation='horizontal',
+                    size_hint=(None, None),
+                    size=(dp(74), dp(34)),
+                    spacing=dp(6),
+                    pos_hint={'center_y': 0.5},
+                )
+                self.btn_edit = MDCard(
+                    size_hint=(None, None),
+                    size=(dp(34), dp(34)),
+                    radius=[10],
+                    elevation=0,
+                    md_bg_color=(0.91, 0.95, 1, 1),
+                    ripple_behavior=True,
+                    on_release=self._on_edit,
+                )
+                e_fl = MDFloatLayout()
+                e_fl.add_widget(
+                    MDIcon(
+                        icon='pencil-outline',
+                        theme_text_color='Custom',
+                        text_color=(0.08, 0.45, 0.82, 1),
+                        font_size='18sp',
+                        size_hint=(None, None),
+                        size=(dp(20), dp(20)),
+                        halign='center',
+                        valign='middle',
+                        pos_hint={'center_x': 0.5, 'center_y': 0.5},
+                    )
+                )
+                self.btn_edit.add_widget(e_fl)
+
+                self.btn_del = MDCard(
+                    size_hint=(None, None),
+                    size=(dp(34), dp(34)),
+                    radius=[10],
+                    elevation=0,
+                    md_bg_color=(1, 0.93, 0.93, 1),
+                    ripple_behavior=True,
+                    on_release=self._on_delete,
+                )
+                d_fl = MDFloatLayout()
+                d_fl.add_widget(
+                    MDIcon(
+                        icon='trash-can-outline',
+                        theme_text_color='Custom',
+                        text_color=(0.82, 0.12, 0.12, 1),
+                        font_size='18sp',
+                        size_hint=(None, None),
+                        size=(dp(20), dp(20)),
+                        halign='center',
+                        valign='middle',
+                        pos_hint={'center_x': 0.5, 'center_y': 0.5},
+                    )
+                )
+                self.btn_del.add_widget(d_fl)
+
+                self.acts_box.add_widget(self.btn_edit)
+                self.acts_box.add_widget(self.btn_del)
+                self.add_widget(self.acts_box)
+
+            def _on_edit(self, *args):
+                if self.is_info or not self.raw_data:
+                    return
+                app = MDApp.get_running_app()
+                if app:
+                    if getattr(app, 'history_exp_dialog', None):
+                        app.history_exp_dialog.dismiss()
+                    app.open_add_expense_dialog(edit_data=self.raw_data)
+
+            def _on_delete(self, *args):
+                if self.is_info or not self.raw_data:
+                    return
+                app = MDApp.get_running_app()
+                if app and self.raw_data.get('id') is not None:
+                    app.confirm_delete_expense(self.raw_data['id'])
+
+            def refresh_view_attrs(self, rv, index, data):
+                self.index = index
+                self.raw_data = data.get('raw_data')
+                self.is_info = bool(data.get('is_info', False))
+
+                self._badge_bg_color.rgba = data.get('icon_bg', [0.94, 0.95, 0.97, 1])
+                self.ico_cat.icon = data.get('icon_name', 'cash-minus')
+                self.ico_cat.text_color = data.get('icon_color', [0.80, 0.14, 0.14, 1])
+
+                self.lbl_cat.text = data.get('cat_text', '')
+                self.lbl_amt.text = data.get('amt_text', '')
+                self.lbl_desc.text = data.get('desc_text', '')
+                self.lbl_meta.text = data.get('meta_text', '')
+
+                if self.is_info:
+                    self.md_bg_color = data.get('bg_color', [0.98, 0.98, 0.99, 1])
+                    self.line_color = (0.90, 0.91, 0.94, 1)
+                    self.acts_box.size = (0, 0)
+                    self.acts_box.opacity = 0
+                    self.acts_box.disabled = True
+                    self.btn_edit.disabled = True
+                    self.btn_del.disabled = True
+                    self.lbl_cat.size_hint_x = 1.0
+                    self.lbl_amt.size_hint_x = 0.0
+                    self.lbl_meta.height = 0
+                    self.lbl_meta.opacity = 0
+                else:
+                    self.md_bg_color = data.get('bg_color', [1, 1, 1, 1])
+                    self.line_color = (0.89, 0.91, 0.94, 1)
+                    self.acts_box.size = (dp(74), dp(34))
+                    self.acts_box.opacity = 1
+                    self.acts_box.disabled = False
+                    self.btn_edit.disabled = False
+                    self.btn_del.disabled = False
+                    self.lbl_cat.size_hint_x = 0.56
+                    self.lbl_amt.size_hint_x = 0.44
+                    self.lbl_meta.height = dp(16)
+                    self.lbl_meta.opacity = 1
+
+                return super().refresh_view_attrs(rv, index, {})
+
+        class _ExpenseRecycleView(_SmoothRecycleView):
+            def __init__(self, app_ref, **kwargs):
+                super().__init__(**kwargs)
+                self.app_ref = app_ref
+
+            def on_scroll_y(self, instance, value):
+                if getattr(self, '_restoring_scroll', False):
+                    return
+                if value <= 0.15 and not self.loading_lock and len(self.data) >= 15:
+                    if (
+                        not getattr(self.app_ref, 'is_loading_more_exp', False)
+                        and getattr(self.app_ref, 'exp_page_offset', 0) < len(getattr(self.app_ref, 'exp_list_source', []))
+                    ):
+                        self.loading_lock = True
+                        self.app_ref.load_more_expenses()
 
         content = MDBoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, height=min(dp(595), Window.height * 0.82), padding=[0, dp(2), 0, 0])
         filter_card = MDCard(orientation='vertical', size_hint=(1, None), adaptive_height=True, radius=[12], elevation=0, md_bg_color=(0.96, 0.97, 0.99, 1), line_color=(0.88, 0.9, 0.94, 1), line_width=1, padding=dp(8), spacing=dp(8))
@@ -10372,165 +11098,19 @@ class RestaurantApp(MDApp):
         filter_card.add_widget(self.lbl_exp_period)
         content.add_widget(filter_card)
 
-        class _ExpenseHistoryRow(RecycleDataViewBehavior, MDCard):
-            def __init__(self, **kwargs):
-                super().__init__(**kwargs)
-                self.orientation = 'horizontal'
-                self.size_hint_y = None
-                self.height = dp(90)
-                self.radius = [12]
-                self.elevation = 0
-                self.line_width = 1
-                self.padding = [dp(10), dp(8)]
-                self.spacing = dp(10)
-                self._raw_item = None
-
-                self.badge = MDCard(
-                    size_hint=(None, None),
-                    size=(dp(40), dp(40)),
-                    radius=[20],
-                    elevation=0,
-                    pos_hint={'center_y': 0.5},
-                )
-                b_fl = MDFloatLayout()
-                self.badge_ico = MDIcon(
-                    icon='cash-minus',
-                    theme_text_color='Custom',
-                    font_size='21sp',
-                    size_hint=(None, None),
-                    size=(dp(24), dp(24)),
-                    halign='center',
-                    valign='middle',
-                    pos_hint={'center_x': 0.5, 'center_y': 0.5},
-                )
-                b_fl.add_widget(self.badge_ico)
-                self.badge.add_widget(b_fl)
-                self.add_widget(self.badge)
-
-                info_box = MDBoxLayout(orientation='vertical', size_hint_x=1, spacing=dp(2), pos_hint={'center_y': 0.5})
-                top_row = MDBoxLayout(orientation='horizontal', size_hint_y=None, height=dp(22), spacing=dp(6))
-                self.lbl_cat = MDLabel(
-                    text='',
-                    font_name='ArabicFont',
-                    font_style='Subtitle2',
-                    bold=True,
-                    theme_text_color='Primary',
-                    shorten=True,
-                    shorten_from='right',
-                    size_hint_x=1,
-                    valign='middle',
-                )
-                self.lbl_amt = MDLabel(
-                    text='',
-                    font_name='ArabicFont',
-                    font_style='Subtitle2',
-                    bold=True,
-                    theme_text_color='Custom',
-                    text_color=(0.82, 0.12, 0.12, 1),
-                    halign='right',
-                    valign='middle',
-                    size_hint_x=None,
-                    width=dp(96),
-                    max_lines=1,
-                )
-                top_row.add_widget(self.lbl_cat)
-                top_row.add_widget(self.lbl_amt)
-
-                self.lbl_desc = MDLabel(
-                    text='',
-                    font_name='ArabicFont',
-                    font_style='Caption',
-                    theme_text_color='Secondary',
-                    max_lines=2,
-                    shorten=True,
-                    shorten_from='right',
-                    valign='center',
-                    size_hint_y=1,
-                )
-                self.lbl_desc.bind(size=lambda inst, val: setattr(inst, 'text_size', val))
-
-                self.lbl_meta = MDLabel(
-                    text='',
-                    font_name='ArabicFont',
-                    font_style='Caption',
-                    theme_text_color='Hint',
-                    shorten=True,
-                    size_hint_y=None,
-                    height=dp(16),
-                )
-                info_box.add_widget(top_row)
-                info_box.add_widget(self.lbl_desc)
-                info_box.add_widget(self.lbl_meta)
-                self.add_widget(info_box)
-
-                self.acts = MDBoxLayout(orientation='horizontal', size_hint=(None, None), size=(dp(74), dp(34)), spacing=dp(6), pos_hint={'center_y': 0.5})
-                self.btn_edit = MDCard(size_hint=(None, None), size=(dp(34), dp(34)), radius=[10], elevation=0, md_bg_color=(0.91, 0.95, 1, 1), ripple_behavior=True, on_release=self._on_edit)
-                efl = MDFloatLayout()
-                efl.add_widget(MDIcon(icon='pencil-outline', theme_text_color='Custom', text_color=(0.08, 0.45, 0.82, 1), font_size='18sp', size_hint=(None, None), size=(dp(20), dp(20)), halign='center', valign='middle', pos_hint={'center_x': 0.5, 'center_y': 0.5}))
-                self.btn_edit.add_widget(efl)
-
-                self.btn_del = MDCard(size_hint=(None, None), size=(dp(34), dp(34)), radius=[10], elevation=0, md_bg_color=(1, 0.93, 0.93, 1), ripple_behavior=True, on_release=self._on_del)
-                dfl = MDFloatLayout()
-                dfl.add_widget(MDIcon(icon='trash-can-outline', theme_text_color='Custom', text_color=(0.82, 0.12, 0.12, 1), font_size='18sp', size_hint=(None, None), size=(dp(20), dp(20)), halign='center', valign='middle', pos_hint={'center_x': 0.5, 'center_y': 0.5}))
-                self.btn_del.add_widget(dfl)
-
-                self.acts.add_widget(self.btn_edit)
-                self.acts.add_widget(self.btn_del)
-                self.add_widget(self.acts)
-
-            def _on_edit(self, *args):
-                app = MDApp.get_running_app()
-                if app and self._raw_item:
-                    if getattr(app, 'history_exp_dialog', None):
-                        app.history_exp_dialog.dismiss()
-                    app.open_add_expense_dialog(edit_data=self._raw_item)
-
-            def _on_del(self, *args):
-                app = MDApp.get_running_app()
-                if app and self._raw_item:
-                    app.confirm_delete_expense(self._raw_item['id'])
-
-            def refresh_view_attrs(self, rv, index, data):
-                self.index = index
-                is_empty = bool(data.get('is_empty', False))
-                self._raw_item = data.get('raw_item')
-                self.badge_ico.icon = data.get('icon', 'cash-minus')
-                self.badge_ico.text_color = data.get('icon_color', (0.8, 0.14, 0.14, 1))
-                self.badge.md_bg_color = data.get('icon_bg', (1, 0.93, 0.93, 1))
-
-                self.lbl_cat.text = data.get('cat_text', '')
-                self.lbl_amt.text = data.get('amt_text', '')
-                self.lbl_amt.width = dp(96) if data.get('amt_text') else 0
-                self.lbl_desc.text = data.get('desc_text', '')
-                self.lbl_meta.text = data.get('meta_text', '')
-
-                if is_empty:
-                    self.md_bg_color = (0.98, 0.98, 0.99, 1)
-                    self.line_color = (0.90, 0.91, 0.94, 1)
-                    self.acts.size = (0, 0)
-                    self.acts.opacity = 0
-                    self.acts.disabled = True
-                else:
-                    self.md_bg_color = (1, 1, 1, 1)
-                    self.line_color = (0.89, 0.91, 0.94, 1)
-                    self.acts.size = (dp(74), dp(34))
-                    self.acts.opacity = 1
-                    self.acts.disabled = False
-                return super().refresh_view_attrs(rv, index, {})
-
-        self.rv_expenses = _SmoothRecycleView(size_hint=(1, 1))
+        self.rv_expenses = _ExpenseRecycleView(self, size_hint=(1, 1))
         lm_exp = RecycleBoxLayout(
-            default_size=(None, dp(90)),
+            default_size=(None, dp(96)),
             default_size_hint=(1, None),
             size_hint_y=None,
             orientation='vertical',
             spacing=dp(8),
-            padding=[0, dp(2), dp(2), dp(4)],
+            padding=[dp(2), dp(4)],
         )
         lm_exp.bind(minimum_height=lm_exp.setter('height'))
-        lm_exp.viewclass = _ExpenseHistoryRow
+        lm_exp.viewclass = _ExpenseRecycleItem
         self.rv_expenses.add_widget(lm_exp)
-        self.rv_expenses.viewclass = _ExpenseHistoryRow
+        self.rv_expenses.viewclass = _ExpenseRecycleItem
         content.add_widget(self.rv_expenses)
 
         total_card = MDCard(orientation='horizontal', size_hint=(1, None), height=dp(46), radius=[12], elevation=0, md_bg_color=(1, 0.95, 0.95, 1), line_color=(0.92, 0.72, 0.72, 1), line_width=1, padding=[dp(14), 0])
@@ -10557,89 +11137,238 @@ class RestaurantApp(MDApp):
         self.filter_expenses_list('auj')
 
     def fetch_expenses_list(self):
-        if not getattr(self, 'rv_expenses', None):
-            return
-        self._preserve_rv_scroll_on_append(
-            self.rv_expenses,
-            [{
-                'is_empty': True,
-                'icon': 'timer-sand',
-                'icon_color': (0.5, 0.5, 0.5, 1),
-                'icon_bg': (0.94, 0.95, 0.97, 1),
-                'cat_text': 'Chargement...',
-                'amt_text': '',
-                'desc_text': 'Veuillez patienter',
-                'meta_text': '',
-                'raw_item': None,
-            }],
-            reset=True,
-        )
+        self._exp_seq = getattr(self, '_exp_seq', 0) + 1
+        seq = self._exp_seq
+        self._exp_raw_cache = None
+        self.exp_list_source = []
+        self.exp_page_offset = 0
+        self.is_loading_more_exp = False
+        if getattr(self, 'rv_expenses', None):
+            self.rv_expenses.loading_lock = False
+        if getattr(self, 'lbl_exp_total', None):
+            self.lbl_exp_total.text = '0,00 DA'
+
         if not self.is_server_reachable:
+            if getattr(self, 'rv_expenses', None):
+                self._preserve_rv_scroll_on_append(
+                    self.rv_expenses,
+                    [{
+                        'cat_text': 'Hors Ligne',
+                        'amt_text': '',
+                        'desc_text': 'Historique indisponible hors ligne.',
+                        'meta_text': '',
+                        'icon_name': 'wifi-off',
+                        'icon_color': [0.5, 0.5, 0.5, 1],
+                        'icon_bg': [0.93, 0.94, 0.96, 1],
+                        'bg_color': [1, 1, 1, 1],
+                        'is_info': True,
+                        'raw_data': None,
+                    }],
+                    reset=True,
+                )
+            return
+
+        if getattr(self, 'rv_expenses', None):
             self._preserve_rv_scroll_on_append(
                 self.rv_expenses,
                 [{
-                    'is_empty': True,
-                    'icon': 'wifi-off',
-                    'icon_color': (0.5, 0.5, 0.5, 1),
-                    'icon_bg': (0.94, 0.95, 0.97, 1),
-                    'cat_text': 'Hors Ligne',
+                    'cat_text': 'Chargement...',
                     'amt_text': '',
-                    'desc_text': 'Historique indisponible hors ligne.',
+                    'desc_text': 'Veuillez patienter',
                     'meta_text': '',
-                    'raw_item': None,
+                    'icon_name': 'timer-sand',
+                    'icon_color': [0.5, 0.5, 0.5, 1],
+                    'icon_bg': [0.94, 0.95, 0.97, 1],
+                    'bg_color': [1, 1, 1, 1],
+                    'is_info': True,
+                    'raw_data': None,
                 }],
                 reset=True,
             )
-            return
-        url = f'{self.api_base}/api/get_expenses?start_date={self.expense_start_date}&end_date={self.expense_end_date}'
+
+        req_start = self.expense_start_date
+        req_end = self.expense_end_date
+        url = f'{self.api_base}/api/get_expenses?start_date={req_start}&end_date={req_end}'
 
         def _on_ok(req, res):
+            if seq != getattr(self, '_exp_seq', 0):
+                return
             if not isinstance(res, dict) or res.get('status') != 'success':
                 self.notify('Erreur de chargement des dépenses.', 'error')
+                if getattr(self, 'rv_expenses', None):
+                    self._preserve_rv_scroll_on_append(
+                        self.rv_expenses,
+                        [{
+                            'cat_text': 'Erreur',
+                            'amt_text': '',
+                            'desc_text': 'Erreur de chargement des dépenses.',
+                            'meta_text': '',
+                            'icon_name': 'alert-circle-outline',
+                            'icon_color': [0.82, 0.12, 0.12, 1],
+                            'icon_bg': [1, 0.93, 0.93, 1],
+                            'bg_color': [1, 1, 1, 1],
+                            'is_info': True,
+                            'raw_data': None,
+                        }],
+                        reset=True,
+                    )
                 return
-            data = res.get('data', [])
-            cat_filter = getattr(self, 'current_exp_category', FAM_ALL)
-            if cat_filter != FAM_ALL:
-                data = [it for it in data if str(it.get('category', '')).strip() == cat_filter]
 
-            total = Decimal('0.00')
-            rv_rows = []
-            for item in data:
-                amt = FinancialEngine.to_decimal(item.get('amount', 0))
-                total += amt
-                cat_raw = str(item.get('category', 'Autre') or 'Autre')
+            raw_list = res.get('data', [])
+            self._exp_raw_cache = {'start': req_start, 'end': req_end, 'data': raw_list}
+            cat_filter = getattr(self, 'current_exp_category', FAM_ALL)
+            threading.Thread(
+                target=self._prepare_expenses_worker,
+                args=(raw_list, cat_filter, seq),
+                daemon=True,
+            ).start()
+
+        def _on_fail(req, err):
+            if seq != getattr(self, '_exp_seq', 0):
+                return
+            self.notify('Erreur réseau', 'error')
+            if getattr(self, 'rv_expenses', None):
+                self._preserve_rv_scroll_on_append(
+                    self.rv_expenses,
+                    [{
+                        'cat_text': 'Erreur',
+                        'amt_text': '',
+                        'desc_text': 'Erreur de connexion serveur.',
+                        'meta_text': '',
+                        'icon_name': 'wifi-off',
+                        'icon_color': [0.82, 0.12, 0.12, 1],
+                        'icon_bg': [1, 0.93, 0.93, 1],
+                        'bg_color': [1, 1, 1, 1],
+                        'is_info': True,
+                        'raw_data': None,
+                    }],
+                    reset=True,
+                )
+
+        UrlRequest(url, on_success=_on_ok, on_failure=_on_fail, on_error=_on_fail, timeout=6)
+
+    def _prepare_expenses_worker(self, raw_data: list, cat_filter: str, seq: int):
+        total = Decimal('0.00')
+        entries = []
+        for item in raw_data or []:
+            if seq != getattr(self, '_exp_seq', 0):
+                return
+            cat_raw = str(item.get('category', 'Autre') or 'Autre')
+            if cat_filter != FAM_ALL and cat_raw.strip() != cat_filter:
+                continue
+            amt = FinancialEngine.to_decimal(item.get('amount', 0))
+            total += amt
+            entries.append({'_server_raw': item, '_amt': amt, '_cat_raw': cat_raw})
+
+        if not entries:
+            entries.append({
+                '_preformatted': {
+                    'cat_text': 'Information',
+                    'amt_text': '',
+                    'desc_text': 'Aucune dépense sur cette période.',
+                    'meta_text': '',
+                    'icon_name': 'receipt-text-outline',
+                    'icon_color': [0.5, 0.5, 0.5, 1],
+                    'icon_bg': [0.93, 0.94, 0.96, 1],
+                    'bg_color': [0.98, 0.98, 0.99, 1],
+                    'is_info': True,
+                    'raw_data': None,
+                }
+            })
+
+        self._apply_expenses_source(entries, total, seq)
+
+    @mainthread
+    def _apply_expenses_source(self, source_entries: list, total: Decimal, seq: int):
+        if seq != getattr(self, '_exp_seq', 0):
+            return
+        if not getattr(self, 'history_exp_dialog', None) or not self.history_exp_dialog.parent:
+            return
+        if getattr(self, 'lbl_exp_total', None):
+            self.lbl_exp_total.text = FinancialEngine.format_money(total)
+        self.exp_list_source = source_entries
+        self.exp_page_offset = 0
+        self.is_loading_more_exp = False
+        if getattr(self, 'rv_expenses', None):
+            self.rv_expenses.loading_lock = False
+            self.rv_expenses.refresh_from_data()
+        self.load_more_expenses(reset=True)
+
+    def load_more_expenses(self, reset: bool = False):
+        if getattr(self, 'is_loading_more_exp', False) and not reset:
+            return
+        if reset:
+            self.exp_page_offset = 0
+            self.is_loading_more_exp = False
+            if getattr(self, 'rv_expenses', None):
+                self.rv_expenses.loading_lock = False
+                self.rv_expenses.scroll_y = 1.0
+                self.rv_expenses.data = []
+
+        src = getattr(self, 'exp_list_source', [])
+        total_items = len(src)
+        if self.exp_page_offset >= total_items:
+            self.is_loading_more_exp = False
+            if getattr(self, 'rv_expenses', None):
+                self.rv_expenses.loading_lock = False
+            return
+
+        self.is_loading_more_exp = True
+        start = self.exp_page_offset
+        batch_size = getattr(self, 'batch_size', 50)
+        end = min(start + batch_size, total_items)
+        batch = src[start:end]
+        seq = getattr(self, '_exp_seq', 0)
+        threading.Thread(
+            target=self._process_expenses_batch,
+            args=(batch, reset, len(batch), seq),
+            daemon=True,
+        ).start()
+
+    def _process_expenses_batch(self, batch: list, reset: bool, batch_len: int, seq: int):
+        rv_data = []
+        for entry in batch:
+            try:
+                if seq != getattr(self, '_exp_seq', 0):
+                    return
+                if '_preformatted' in entry:
+                    rv_data.append(entry['_preformatted'])
+                    continue
+                item = entry['_server_raw']
+                amt = entry['_amt']
+                cat_raw = entry['_cat_raw']
                 desc_raw = str(item.get('description', '-') or '-')
                 user_raw = str(item.get('user', '') or '')
                 st = get_expense_style(cat_raw)
-                rv_rows.append({
-                    'is_empty': False,
-                    'icon': st['icon'],
-                    'icon_color': st['color'],
-                    'icon_bg': st['bg'],
+                rv_data.append({
                     'cat_text': self.fix_text(cat_raw),
                     'amt_text': FinancialEngine.format_money(amt),
                     'desc_text': self.fix_text(desc_raw),
                     'meta_text': f"{item.get('date', '')} | {self.fix_text(user_raw)}",
-                    'raw_item': item,
+                    'icon_name': st['icon'],
+                    'icon_color': list(st['color']),
+                    'icon_bg': list(st['bg']),
+                    'bg_color': [1, 1, 1, 1],
+                    'is_info': False,
+                    'raw_data': item,
                 })
+            except Exception:
+                continue
+        self._append_expenses_to_rv(rv_data, reset, batch_len, seq)
 
-            self.lbl_exp_total.text = FinancialEngine.format_money(total)
-            if not rv_rows:
-                rv_rows.append({
-                    'is_empty': True,
-                    'icon': 'receipt-text-outline',
-                    'icon_color': (0.5, 0.5, 0.5, 1),
-                    'icon_bg': (0.94, 0.95, 0.97, 1),
-                    'cat_text': 'Aucune dépense',
-                    'amt_text': '',
-                    'desc_text': 'Aucune dépense sur cette période.',
-                    'meta_text': '',
-                    'raw_item': None,
-                })
-            if getattr(self, 'rv_expenses', None):
-                self._preserve_rv_scroll_on_append(self.rv_expenses, rv_rows, reset=True)
-
-        UrlRequest(url, on_success=_on_ok, on_failure=lambda r, e: self.notify('Erreur réseau', 'error'), on_error=lambda r, e: self.notify('Erreur réseau', 'error'), timeout=6)
+    @mainthread
+    def _append_expenses_to_rv(self, new_data: list, reset: bool, consumed_len: int, seq: int):
+        if seq != getattr(self, '_exp_seq', 0):
+            return
+        if not getattr(self, 'rv_expenses', None) or not getattr(self, 'history_exp_dialog', None) or not self.history_exp_dialog.parent:
+            self.is_loading_more_exp = False
+            return
+        if reset:
+            self.exp_page_offset = consumed_len
+        else:
+            self.exp_page_offset += consumed_len
+        self._preserve_rv_scroll_on_append(self.rv_expenses, new_data, reset)
+        self.is_loading_more_exp = False
 
     def confirm_delete_expense(self, exp_id: int):
         def _do_delete():
@@ -10677,7 +11406,7 @@ class RestaurantApp(MDApp):
         else:
             self.all_suppliers = entities
         Clock.schedule_once(lambda dt: self.cache_store.put(key, data=entities), 0.1)
-        if getattr(self, 'mgmt_dialog', None) and self.current_entity_type_mgmt == entity_type:
+        if getattr(self, 'mgmt_dialog', None) and self.mgmt_dialog.parent and self.current_entity_type_mgmt == entity_type:
             self.filter_entities_for_manager(self.entity_search.get_value() if hasattr(self, 'entity_search') else '')
 
     def update_local_entity_balance(self, entity_id, change_amount: float):
@@ -10696,6 +11425,8 @@ class RestaurantApp(MDApp):
             return
         self.current_entity_type_mgmt = entity_type
         self.current_entity_sort = 'name'
+        self._mgmt_search_seq = getattr(self, '_mgmt_search_seq', 0) + 1
+        seq = self._mgmt_search_seq
         if self.is_server_reachable:
             self.fetch_entities(entity_type)
         else:
@@ -10791,7 +11522,7 @@ class RestaurantApp(MDApp):
         self._fit_dialog(self.mgmt_dialog)
         self.mgmt_dialog.open()
         source = self.all_clients if entity_type == 'account' else self.all_suppliers
-        self.populate_entity_manager_list(source)
+        self.populate_entity_manager_list(source, seq=seq)
 
     def toggle_entity_sort(self, instance):
         if getattr(self, 'current_entity_sort', 'name') == 'name':
@@ -10810,22 +11541,32 @@ class RestaurantApp(MDApp):
         query = self.entity_search.get_value() if hasattr(self, 'entity_search') else text_arg
         if self._entity_search_event:
             self._entity_search_event.cancel()
+        self._mgmt_search_seq = getattr(self, '_mgmt_search_seq', 0) + 1
+        seq = self._mgmt_search_seq
         self._entity_search_event = Clock.schedule_once(
-            lambda dt: threading.Thread(target=self._mgmt_search_worker, args=(query,), daemon=True).start(),
+            lambda dt, q=query, s=seq: threading.Thread(target=self._mgmt_search_worker, args=(q, s), daemon=True).start(),
             0.22,
         )
 
-    def _mgmt_search_worker(self, text: str):
+    def _mgmt_search_worker(self, text: str, seq: int = None):
+        if seq is not None and seq != getattr(self, '_mgmt_search_seq', 0):
+            return
         source = list(self.all_clients if self.current_entity_type_mgmt == 'account' else self.all_suppliers)
         if not text:
-            self.populate_entity_manager_list(source)
+            self.populate_entity_manager_list(source, seq=seq)
             return
         txt = text.lower()
         filtered = [e for e in source if txt in str(e.get('name', '')).lower() or txt in str(e.get('phone', '')).lower()]
-        self.populate_entity_manager_list(filtered)
+        if seq is not None and seq != getattr(self, '_mgmt_search_seq', 0):
+            return
+        self.populate_entity_manager_list(filtered, seq=seq)
 
     @mainthread
-    def populate_entity_manager_list(self, entities: list):
+    def populate_entity_manager_list(self, entities: list, seq: int = None):
+        if seq is not None and seq != getattr(self, '_mgmt_search_seq', 0):
+            return
+        if not getattr(self, 'mgmt_dialog', None) or not self.mgmt_dialog.parent:
+            return
         if getattr(self, 'current_entity_sort', 'name') == 'balance':
             sorted_entities = sorted(entities, key=lambda x: FinancialEngine.to_decimal(x.get('balance', 0)), reverse=True)
         else:
@@ -11329,7 +12070,7 @@ class RestaurantApp(MDApp):
         def _offline_fallback():
             self.save_to_history(data, synced=False)
             self.update_local_entity_balance(data['entity_id'], -float(amt_dec))
-            if getattr(self, 'mgmt_dialog', None):
+            if getattr(self, 'mgmt_dialog', None) and self.mgmt_dialog.parent:
                 self.populate_entity_manager_list(self.all_clients if base_type == 'client_pay' else self.all_suppliers)
             self.notify('Enregistré localement (hors ligne).', 'warning')
             _finish()
@@ -11492,38 +12233,78 @@ class RestaurantApp(MDApp):
 
     def _process_entity_history_data(self, start_date, end_date):
         if not self.is_server_reachable:
-            self.rv_entity_history.data = [{
-                'type_str': 'Hors Ligne', 'ref_str': '', 'entity_str': 'Historique indisponible hors ligne',
-                'date_str': '', 'amount_text': '', 'icon': 'wifi-off',
-                'icon_color': [0.5, 0.5, 0.5, 1], 'bg_color': [1, 1, 1, 1],
-                'is_local': False, 'raw_data': None,
-            }]
+            self._eh_seq = getattr(self, '_eh_seq', 0) + 1
+            self.eh_list_source = []
+            self.eh_page_offset = 0
+            self.is_loading_more_eh = False
+            if getattr(self, 'rv_entity_history', None):
+                self.rv_entity_history.loading_lock = False
+                self._preserve_rv_scroll_on_append(
+                    self.rv_entity_history,
+                    [{
+                        'type_str': 'Hors Ligne', 'ref_str': '', 'entity_str': 'Historique indisponible hors ligne',
+                        'date_str': '', 'amount_text': '', 'icon': 'wifi-off',
+                        'icon_color': [0.5, 0.5, 0.5, 1], 'bg_color': [1, 1, 1, 1],
+                        'is_local': False, 'raw_data': None,
+                    }],
+                    reset=True,
+                )
             return
+
+        self._eh_seq = getattr(self, '_eh_seq', 0) + 1
+        seq = self._eh_seq
+        self.eh_list_source = []
+        self.eh_page_offset = 0
+        self.is_loading_more_eh = False
+        if getattr(self, 'rv_entity_history', None):
+            self.rv_entity_history.loading_lock = False
+
+        target_entity = dict(getattr(self, 'history_target_entity', {}) or {})
+        eh_filter = getattr(self, 'current_eh_filter', 'ALL')
+        is_supplier_mgmt = self.current_entity_type_mgmt == 'supplier'
 
         def _worker():
             history_rows, open_trans_ids, ok = self._fetch_history_and_open_tables_sync(start_date, end_date)
-            if not ok:
-                Clock.schedule_once(lambda dt: setattr(self.rv_entity_history, 'data', [{
-                    'type_str': 'Erreur', 'ref_str': '', 'entity_str': 'Erreur de connexion serveur.',
-                    'date_str': '', 'amount_text': '', 'icon': 'wifi-off',
-                    'icon_color': [0.8, 0, 0, 1], 'bg_color': [1, 1, 1, 1],
-                    'is_local': False, 'raw_data': None,
-                }]), 0)
+            if seq != getattr(self, '_eh_seq', 0):
                 return
-            Clock.schedule_once(lambda dt: self._render_entity_history_rows(history_rows, open_trans_ids), 0)
+            if not ok:
+                def _on_fail(dt):
+                    if seq != getattr(self, '_eh_seq', 0):
+                        return
+                    if getattr(self, 'rv_entity_history', None):
+                        self._preserve_rv_scroll_on_append(
+                            self.rv_entity_history,
+                            [{
+                                'type_str': 'Erreur', 'ref_str': '', 'entity_str': 'Erreur de connexion serveur.',
+                                'date_str': '', 'amount_text': '', 'icon': 'wifi-off',
+                                'icon_color': [0.8, 0, 0, 1], 'bg_color': [1, 1, 1, 1],
+                                'is_local': False, 'raw_data': None,
+                            }],
+                            reset=True,
+                        )
+
+                Clock.schedule_once(_on_fail, 0)
+                return
+            self._prepare_entity_history_worker(
+                history_rows or [],
+                open_trans_ids or set(),
+                target_entity,
+                eh_filter,
+                is_supplier_mgmt,
+                seq,
+            )
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _render_entity_history_rows(self, result: list, open_trans_ids: set):
-        if not hasattr(self, 'rv_entity_history') or not getattr(self, 'history_target_entity', None):
-            return
-        rv_data = []
-        target_id = str(self.history_target_entity.get('id', '')).strip()
-        target_name = str(self.history_target_entity.get('name', '')).strip().lower()
+    def _prepare_entity_history_worker(self, result: list, open_trans_ids: set, target_entity: dict, eh_filter: str, is_supplier_mgmt: bool, seq: int):
+        target_id = str(target_entity.get('id', '')).strip()
+        target_name = str(target_entity.get('name', '')).strip().lower()
         main_prefixes = (DOC_BT, DOC_BV, DOC_BA, DOC_BI)
-        eh_filter = getattr(self, 'current_eh_filter', 'ALL')
+        filtered_entries = []
 
-        for item in (result or []):
+        for item in result:
+            if seq != getattr(self, '_eh_seq', 0):
+                return
             if self._is_open_table_history_item(item, open_trans_ids):
                 continue
             item_eid = item.get('entity_id')
@@ -11535,7 +12316,6 @@ class RestaurantApp(MDApp):
             desc = str(item.get('desc', '')).strip()
             desc_low = desc.lower()
             prefix = desc[:2].upper() if len(desc) >= 2 else ''
-            amount = FinancialEngine.to_decimal(item.get('amount', 0))
             is_main_doc = prefix in main_prefixes
             is_excess = any(k in desc_low for k in ('excédent', 'excedent', 'فائض'))
             is_linked_doc_payment = (
@@ -11557,49 +12337,135 @@ class RestaurantApp(MDApp):
                 elif prefix != eh_filter:
                     continue
 
-            vis = DOC_VISUALS.get(prefix, {'icon': 'file-document', 'color': (0.2, 0.2, 0.2, 1), 'bg': (0.98, 0.98, 0.99, 1)})
-            icon, color, bg_c = vis['icon'], vis['color'], vis['bg']
-            amount_text = FinancialEngine.format_money(abs(amount))
-            final_desc = desc
-            type_str = DOC_LABELS_FR.get(prefix, 'Opération')
-
-            if not is_main_doc:
-                if amount < 0:
-                    is_supp = (self.current_entity_type_mgmt == 'supplier') or any(k in desc_low for k in ('règlement', 'reglement', 'supplier', 'سداد'))
-                    icon = 'cash-refund' if is_supp else 'cash-plus'
-                    color = (0.88, 0.45, 0, 1) if is_supp else (0.04, 0.62, 0.25, 1)
-                    bg_c = (1, 0.95, 0.9, 1) if is_supp else (0.93, 1, 0.94, 1)
-                    type_str = 'Règlement' if is_supp else 'Versement'
-                    amount_text = f'+ {FinancialEngine.format_money(abs(amount))}'
-                    final_desc = 'Versement (Excédent)' if is_excess else (desc if desc else f"{type_str} ({item.get('user', '')})")
-                else:
-                    icon, color, bg_c = 'notebook-edit', (0.82, 0.12, 0.12, 1), (1, 0.94, 0.94, 1)
-                    type_str = 'Crédit / Dette'
-                    amount_text = f'- {FinancialEngine.format_money(abs(amount))}'
-                    final_desc = desc if ('crédit' in desc_low or 'dette' in desc_low) else f'Crédit ({desc})'
-
-            rv_data.append({
-                'type_str': type_str,
-                'ref_str': f"{item.get('time', '')} • {item.get('user', '')}",
-                'entity_str': final_desc,
-                'date_str': '',
-                'amount_text': amount_text,
-                'icon': icon,
-                'icon_color': color,
-                'bg_color': bg_c,
-                'is_local': False,
-                'raw_data': item,
-                'key': '',
+            filtered_entries.append({
+                '_server_raw': item,
+                '_is_supplier_mgmt': is_supplier_mgmt,
             })
 
-        if not rv_data:
-            rv_data.append({
-                'type_str': 'Information', 'ref_str': '', 'entity_str': 'Aucune transaction trouvée.',
-                'date_str': '', 'amount_text': '', 'icon': 'filter-outline',
-                'icon_color': [0.5, 0.5, 0.5, 1], 'bg_color': [1, 1, 1, 1],
-                'is_local': False, 'raw_data': None,
+        if not filtered_entries:
+            filtered_entries.append({
+                '_preformatted': {
+                    'type_str': 'Information', 'ref_str': '', 'entity_str': 'Aucune transaction trouvée.',
+                    'date_str': '', 'amount_text': '', 'icon': 'filter-outline',
+                    'icon_color': [0.5, 0.5, 0.5, 1], 'bg_color': [1, 1, 1, 1],
+                    'is_local': False, 'raw_data': None,
+                }
             })
-        self._preserve_rv_scroll_on_append(self.rv_entity_history, rv_data, reset=True)
+
+        self._apply_entity_history_source(filtered_entries, seq)
+
+    @mainthread
+    def _apply_entity_history_source(self, source_entries: list, seq: int):
+        if seq != getattr(self, '_eh_seq', 0):
+            return
+        if not getattr(self, 'entity_hist_dialog', None) or not self.entity_hist_dialog.parent:
+            return
+        self.eh_list_source = source_entries
+        self.eh_page_offset = 0
+        self.is_loading_more_eh = False
+        if getattr(self, 'rv_entity_history', None):
+            self.rv_entity_history.loading_lock = False
+            self.rv_entity_history.refresh_from_data()
+        self.load_more_entity_history(reset=True)
+
+    def load_more_entity_history(self, reset: bool = False):
+        if getattr(self, 'is_loading_more_eh', False) and not reset:
+            return
+        if reset:
+            self.eh_page_offset = 0
+            self.is_loading_more_eh = False
+            if getattr(self, 'rv_entity_history', None):
+                self.rv_entity_history.loading_lock = False
+                self.rv_entity_history.scroll_y = 1.0
+                self.rv_entity_history.data = []
+
+        src = getattr(self, 'eh_list_source', [])
+        total_items = len(src)
+        if self.eh_page_offset >= total_items:
+            self.is_loading_more_eh = False
+            if getattr(self, 'rv_entity_history', None):
+                self.rv_entity_history.loading_lock = False
+            return
+
+        self.is_loading_more_eh = True
+        start = self.eh_page_offset
+        end = min(start + 50, total_items)
+        batch = src[start:end]
+        seq = getattr(self, '_eh_seq', 0)
+        threading.Thread(
+            target=self._process_entity_history_batch,
+            args=(batch, reset, len(batch), seq),
+            daemon=True,
+        ).start()
+
+    def _process_entity_history_batch(self, batch: list, reset: bool, batch_len: int, seq: int):
+        main_prefixes = (DOC_BT, DOC_BV, DOC_BA, DOC_BI)
+        rv_data = []
+        for entry in batch:
+            try:
+                if '_preformatted' in entry:
+                    rv_data.append(entry['_preformatted'])
+                    continue
+                item = entry['_server_raw']
+                is_supplier_mgmt = entry.get('_is_supplier_mgmt', False)
+                desc = str(item.get('desc', '')).strip()
+                desc_low = desc.lower()
+                prefix = desc[:2].upper() if len(desc) >= 2 else ''
+                amount = FinancialEngine.to_decimal(item.get('amount', 0))
+                is_main_doc = prefix in main_prefixes
+                is_excess = any(k in desc_low for k in ('excédent', 'excedent', 'فائض'))
+
+                vis = DOC_VISUALS.get(prefix, {'icon': 'file-document', 'color': (0.2, 0.2, 0.2, 1), 'bg': (0.98, 0.98, 0.99, 1)})
+                icon, color, bg_c = vis['icon'], vis['color'], vis['bg']
+                amount_text = FinancialEngine.format_money(abs(amount))
+                final_desc = desc
+                type_str = DOC_LABELS_FR.get(prefix, 'Opération')
+
+                if not is_main_doc:
+                    if amount < 0:
+                        is_supp = is_supplier_mgmt or any(k in desc_low for k in ('règlement', 'reglement', 'supplier', 'سداد'))
+                        icon = 'cash-refund' if is_supp else 'cash-plus'
+                        color = (0.88, 0.45, 0, 1) if is_supp else (0.04, 0.62, 0.25, 1)
+                        bg_c = (1, 0.95, 0.9, 1) if is_supp else (0.93, 1, 0.94, 1)
+                        type_str = 'Règlement' if is_supp else 'Versement'
+                        amount_text = f'+ {FinancialEngine.format_money(abs(amount))}'
+                        final_desc = 'Versement (Excédent)' if is_excess else (desc if desc else f"{type_str} ({item.get('user', '')})")
+                    else:
+                        icon, color, bg_c = 'notebook-edit', (0.82, 0.12, 0.12, 1), (1, 0.94, 0.94, 1)
+                        type_str = 'Crédit / Dette'
+                        amount_text = f'- {FinancialEngine.format_money(abs(amount))}'
+                        final_desc = desc if ('crédit' in desc_low or 'dette' in desc_low) else f'Crédit ({desc})'
+
+                rv_data.append({
+                    'type_str': type_str,
+                    'ref_str': f"{item.get('time', '')} • {item.get('user', '')}",
+                    'entity_str': final_desc,
+                    'date_str': '',
+                    'amount_text': amount_text,
+                    'icon': icon,
+                    'icon_color': color,
+                    'bg_color': bg_c,
+                    'is_local': False,
+                    'raw_data': item,
+                    'key': '',
+                })
+            except Exception:
+                continue
+        self._append_entity_history_to_rv(rv_data, reset, batch_len, seq)
+
+    @mainthread
+    def _append_entity_history_to_rv(self, new_data: list, reset: bool, consumed_len: int, seq: int):
+        if seq != getattr(self, '_eh_seq', 0):
+            return
+        if not getattr(self, 'rv_entity_history', None) or not getattr(self, 'entity_hist_dialog', None) or not self.entity_hist_dialog.parent:
+            self.is_loading_more_eh = False
+            return
+        if reset:
+            self.eh_page_offset = consumed_len
+        else:
+            self.eh_page_offset += consumed_len
+        self._preserve_rv_scroll_on_append(self.rv_entity_history, new_data, reset)
+        self.is_loading_more_eh = False
 
     def save_to_history(self, data: dict, synced: bool = False):
         if not synced:
@@ -11621,7 +12487,7 @@ class RestaurantApp(MDApp):
         self.editing_transaction_key = None
         if not synced:
             self._reset_notification_state(0)
-            if getattr(self, 'pending_dialog', None):
+            if getattr(self, 'pending_dialog', None) and self.pending_dialog.parent:
                 self.refresh_history_list()
 
     def show_pending_dialog(self):
@@ -11837,7 +12703,15 @@ class RestaurantApp(MDApp):
         return history_rows, open_trans_ids, history_ok
 
     def _process_history_data(self, start_date, end_date):
-        self.history_rv_data = []
+        self._history_seq = getattr(self, '_history_seq', 0) + 1
+        seq = self._history_seq
+        self.history_list_source = []
+        self.history_page_offset = 0
+        self.is_loading_more_history = False
+        if getattr(self, 'rv_history', None):
+            self.rv_history.loading_lock = False
+
+        local_rows = []
         local_items = []
         for k in list(self.offline_store.keys()):
             try:
@@ -11926,7 +12800,7 @@ class RestaurantApp(MDApp):
                     amount_text = f'- {FinancialEngine.format_money(abs(amount))}'
 
             ref_prefix = 'Erreur Sync' if sync_err else 'Local'
-            self.history_rv_data.append({
+            local_rows.append({
                 'type_str': full_doc_name,
                 'ref_str': f"{ref_prefix} • {data.get('user_name', self.current_user_name)}",
                 'entity_str': sync_err if sync_err else entity_name,
@@ -11940,41 +12814,62 @@ class RestaurantApp(MDApp):
                 'raw_data': None,
             })
 
-        self._preserve_rv_scroll_on_append(self.rv_history, list(self.history_rv_data), reset=True)
+        self._history_local_rows = list(local_rows)
+
         if self.is_server_reachable:
+            if local_rows:
+                self.history_list_source = [{'_preformatted': r} for r in local_rows]
+                self.load_more_history(reset=True)
+            elif getattr(self, 'rv_history', None):
+                self._preserve_rv_scroll_on_append(
+                    self.rv_history,
+                    [{
+                        'type_str': 'Chargement...', 'ref_str': '', 'entity_str': 'Veuillez patienter',
+                        'date_str': '', 'amount_text': '', 'icon': 'timer-sand',
+                        'icon_color': [0.5, 0.5, 0.5, 1], 'bg_color': [1, 1, 1, 1],
+                        'is_local': False, 'key': '', 'raw_data': None,
+                    }],
+                    reset=True,
+                )
+            hist_filter = self.current_history_filter
+
             def _worker():
                 rows, open_ids, ok = self._fetch_history_and_open_tables_sync(start_date, end_date)
+                if seq != getattr(self, '_history_seq', 0):
+                    return
                 if ok:
-                    Clock.schedule_once(lambda dt: self._on_history_server_loaded(rows, open_ids), 0)
+                    self._prepare_history_server_worker(
+                        rows or [],
+                        open_ids or set(),
+                        list(local_rows),
+                        hist_filter,
+                        seq,
+                    )
                 else:
-                    Clock.schedule_once(lambda dt: self._on_history_fail(None, 'Serveur inaccessible'), 0)
+                    Clock.schedule_once(lambda dt: self._on_history_fail(None, 'Serveur inaccessible', seq=seq), 0)
 
             threading.Thread(target=_worker, daemon=True).start()
         else:
-            if not self.history_rv_data:
-                self.history_rv_data.append({
-                    'type_str': 'Information', 'ref_str': '', 'entity_str': 'Aucune opération trouvée.',
-                    'date_str': '', 'amount_text': '', 'icon': 'information-outline',
-                    'icon_color': [0.5, 0.5, 0.5, 1], 'bg_color': [1, 1, 1, 1],
-                    'is_local': False, 'key': '', 'raw_data': None,
+            entries = [{'_preformatted': r} for r in local_rows]
+            if not entries:
+                entries.append({
+                    '_preformatted': {
+                        'type_str': 'Information', 'ref_str': '', 'entity_str': 'Aucune opération trouvée.',
+                        'date_str': '', 'amount_text': '', 'icon': 'information-outline',
+                        'icon_color': [0.5, 0.5, 0.5, 1], 'bg_color': [1, 1, 1, 1],
+                        'is_local': False, 'key': '', 'raw_data': None,
+                    }
                 })
-            self._preserve_rv_scroll_on_append(self.rv_history, list(self.history_rv_data), reset=True)
+            self.history_list_source = entries
+            self.load_more_history(reset=True)
 
-    def _on_history_server_loaded(self, result, open_trans_ids: set = None):
-        open_ids = open_trans_ids or set()
-        if not result:
-            if not self.history_rv_data:
-                self.history_rv_data.append({
-                    'type_str': 'Information', 'ref_str': '', 'entity_str': 'Aucune opération trouvée.',
-                    'date_str': '', 'amount_text': '', 'icon': 'information-outline',
-                    'icon_color': [0.5, 0.5, 0.5, 1], 'bg_color': [1, 1, 1, 1],
-                    'is_local': False, 'key': '', 'raw_data': None,
-                })
-            self._preserve_rv_scroll_on_append(self.rv_history, list(self.history_rv_data), reset=True)
-            return
-
+    def _prepare_history_server_worker(self, result: list, open_ids: set, local_rows: list, hist_filter: str, seq: int):
         main_prefixes = (DOC_BT, DOC_BV, DOC_BA, DOC_BI)
+        entries = [{'_preformatted': r} for r in local_rows]
+
         for item in result:
+            if seq != getattr(self, '_history_seq', 0):
+                return
             if item.get('is_transfer', False):
                 continue
             if self._is_open_table_history_item(item, open_ids):
@@ -11994,72 +12889,162 @@ class RestaurantApp(MDApp):
                 continue
 
             is_reg = any(k in desc_low for k in ('règlement', 'reglement', 'سداد', 'supplier'))
-            if self.current_history_filter != 'ALL':
-                if self.current_history_filter == 'VERSEMENT':
+            if hist_filter != 'ALL':
+                if hist_filter == 'VERSEMENT':
                     if is_main_doc or amount >= 0 or is_reg:
                         continue
-                elif self.current_history_filter == 'REGLEMENT':
+                elif hist_filter == 'REGLEMENT':
                     if is_main_doc or amount >= 0 or not is_reg:
                         continue
-                elif self.current_history_filter == 'CREDIT':
+                elif hist_filter == 'CREDIT':
                     if is_main_doc or amount < 0:
                         continue
                 else:
-                    if not is_main_doc or prefix != self.current_history_filter:
+                    if not is_main_doc or prefix != hist_filter:
                         continue
 
-            raw_ent = str(item.get('entity', ''))
-            ent_disp = 'COMPTOIR' if ServerProtocol.is_default_entity_name(raw_ent) else raw_ent
+            entries.append({'_server_raw': item})
 
-            full_doc_name = DOC_LABELS_FR.get(prefix, desc)
-            vis = DOC_VISUALS.get(prefix, {'icon': 'file-document', 'color': (0, 0.5, 0.8, 1), 'bg': (0.98, 0.99, 1, 1)})
-            bg_col, icon_name, icon_color = vis['bg'], vis['icon'], vis['color']
-            amount_text = FinancialEngine.format_money(abs(amount))
-
-            if not is_main_doc:
-                if amount < 0:
-                    full_doc_name = 'Règlement' if is_reg else 'Versement'
-                    icon_name = 'cash-refund' if is_reg else 'cash-plus'
-                    icon_color = (0.88, 0.45, 0, 1) if is_reg else (0.04, 0.62, 0.25, 1)
-                    bg_col = (1, 0.95, 0.9, 1) if is_reg else (0.93, 1, 0.94, 1)
-                    amount_text = f'+ {FinancialEngine.format_money(abs(amount))}'
-                else:
-                    full_doc_name, icon_name, icon_color, bg_col = 'Crédit / Dette', 'notebook-edit', (0.82, 0.12, 0.12, 1), (1, 0.94, 0.94, 1)
-                    amount_text = f'- {FinancialEngine.format_money(abs(amount))}'
-
-            t_raw = str(item.get('time', ''))
-            time_str = t_raw.split(' ')[1] if ' ' in t_raw else t_raw
-            self.history_rv_data.append({
-                'type_str': full_doc_name,
-                'ref_str': f"{desc} • {item.get('user', '')}",
-                'entity_str': ent_disp,
-                'date_str': time_str,
-                'amount_text': amount_text,
-                'icon': icon_name,
-                'icon_color': icon_color,
-                'bg_color': bg_col,
-                'is_local': False,
-                'key': '',
-                'raw_data': item,
+        if not entries:
+            entries.append({
+                '_preformatted': {
+                    'type_str': 'Information', 'ref_str': '', 'entity_str': 'Aucune opération trouvée.',
+                    'date_str': '', 'amount_text': '', 'icon': 'information-outline',
+                    'icon_color': [0.5, 0.5, 0.5, 1], 'bg_color': [1, 1, 1, 1],
+                    'is_local': False, 'key': '', 'raw_data': None,
+                }
             })
 
-        if not self.history_rv_data:
-            self.history_rv_data.append({
-                'type_str': 'Information', 'ref_str': '', 'entity_str': 'Aucune opération trouvée.',
-                'date_str': '', 'amount_text': '', 'icon': 'information-outline',
-                'icon_color': [0.5, 0.5, 0.5, 1], 'bg_color': [1, 1, 1, 1],
+        self._apply_history_source(entries, seq)
+
+    @mainthread
+    def _apply_history_source(self, source_entries: list, seq: int):
+        if seq != getattr(self, '_history_seq', 0):
+            return
+        if not getattr(self, 'pending_dialog', None) or not self.pending_dialog.parent:
+            return
+        self.history_list_source = source_entries
+        self.history_page_offset = 0
+        self.is_loading_more_history = False
+        if getattr(self, 'rv_history', None):
+            self.rv_history.loading_lock = False
+            self.rv_history.refresh_from_data()
+        self.load_more_history(reset=True)
+
+    def load_more_history(self, reset: bool = False):
+        if getattr(self, 'is_loading_more_history', False) and not reset:
+            return
+        if reset:
+            self.history_page_offset = 0
+            self.is_loading_more_history = False
+            if getattr(self, 'rv_history', None):
+                self.rv_history.loading_lock = False
+                self.rv_history.scroll_y = 1.0
+                self.rv_history.data = []
+
+        src = getattr(self, 'history_list_source', [])
+        total_items = len(src)
+        if self.history_page_offset >= total_items:
+            self.is_loading_more_history = False
+            if getattr(self, 'rv_history', None):
+                self.rv_history.loading_lock = False
+            return
+
+        self.is_loading_more_history = True
+        start = self.history_page_offset
+        end = min(start + 50, total_items)
+        batch = src[start:end]
+        seq = getattr(self, '_history_seq', 0)
+        threading.Thread(
+            target=self._process_history_batch,
+            args=(batch, reset, len(batch), seq),
+            daemon=True,
+        ).start()
+
+    def _process_history_batch(self, batch: list, reset: bool, batch_len: int, seq: int):
+        main_prefixes = (DOC_BT, DOC_BV, DOC_BA, DOC_BI)
+        rv_data = []
+        for entry in batch:
+            try:
+                if '_preformatted' in entry:
+                    rv_data.append(entry['_preformatted'])
+                    continue
+                item = entry['_server_raw']
+                desc = str(item.get('desc', '')).strip()
+                desc_low = desc.lower()
+                prefix = desc[:2].upper() if len(desc) >= 2 else ''
+                amount = FinancialEngine.to_decimal(item.get('amount', 0))
+                is_main_doc = prefix in main_prefixes
+                is_reg = any(k in desc_low for k in ('règlement', 'reglement', 'سداد', 'supplier'))
+
+                raw_ent = str(item.get('entity', ''))
+                ent_disp = 'COMPTOIR' if ServerProtocol.is_default_entity_name(raw_ent) else raw_ent
+
+                full_doc_name = DOC_LABELS_FR.get(prefix, desc)
+                vis = DOC_VISUALS.get(prefix, {'icon': 'file-document', 'color': (0, 0.5, 0.8, 1), 'bg': (0.98, 0.99, 1, 1)})
+                bg_col, icon_name, icon_color = vis['bg'], vis['icon'], vis['color']
+                amount_text = FinancialEngine.format_money(abs(amount))
+
+                if not is_main_doc:
+                    if amount < 0:
+                        full_doc_name = 'Règlement' if is_reg else 'Versement'
+                        icon_name = 'cash-refund' if is_reg else 'cash-plus'
+                        icon_color = (0.88, 0.45, 0, 1) if is_reg else (0.04, 0.62, 0.25, 1)
+                        bg_col = (1, 0.95, 0.9, 1) if is_reg else (0.93, 1, 0.94, 1)
+                        amount_text = f'+ {FinancialEngine.format_money(abs(amount))}'
+                    else:
+                        full_doc_name, icon_name, icon_color, bg_col = 'Crédit / Dette', 'notebook-edit', (0.82, 0.12, 0.12, 1), (1, 0.94, 0.94, 1)
+                        amount_text = f'- {FinancialEngine.format_money(abs(amount))}'
+
+                t_raw = str(item.get('time', ''))
+                time_str = t_raw.split(' ')[1] if ' ' in t_raw else t_raw
+                rv_data.append({
+                    'type_str': full_doc_name,
+                    'ref_str': f"{desc} • {item.get('user', '')}",
+                    'entity_str': ent_disp,
+                    'date_str': time_str,
+                    'amount_text': amount_text,
+                    'icon': icon_name,
+                    'icon_color': icon_color,
+                    'bg_color': bg_col,
+                    'is_local': False,
+                    'key': '',
+                    'raw_data': item,
+                })
+            except Exception:
+                continue
+        self._append_history_to_rv(rv_data, reset, batch_len, seq)
+
+    @mainthread
+    def _append_history_to_rv(self, new_data: list, reset: bool, consumed_len: int, seq: int):
+        if seq != getattr(self, '_history_seq', 0):
+            return
+        if not getattr(self, 'rv_history', None) or not getattr(self, 'pending_dialog', None) or not self.pending_dialog.parent:
+            self.is_loading_more_history = False
+            return
+        if reset:
+            self.history_page_offset = consumed_len
+        else:
+            self.history_page_offset += consumed_len
+        self._preserve_rv_scroll_on_append(self.rv_history, new_data, reset)
+        self.is_loading_more_history = False
+
+    def _on_history_fail(self, req, err, seq=None):
+        if seq is not None and seq != getattr(self, '_history_seq', 0):
+            return
+        entries = [{'_preformatted': r} for r in getattr(self, '_history_local_rows', [])]
+        entries.append({
+            '_preformatted': {
+                'type_str': 'Erreur', 'ref_str': str(err), 'entity_str': 'Erreur de chargement serveur.',
+                'date_str': '', 'amount_text': '', 'icon': 'alert-circle',
+                'icon_color': [0.8, 0, 0, 1], 'bg_color': [1, 1, 1, 1],
                 'is_local': False, 'key': '', 'raw_data': None,
-            })
-        self._preserve_rv_scroll_on_append(self.rv_history, list(self.history_rv_data), reset=True)
-
-    def _on_history_fail(self, req, err):
-        self.history_rv_data.append({
-            'type_str': 'Erreur', 'ref_str': str(err), 'entity_str': 'Erreur de chargement serveur.',
-            'date_str': '', 'amount_text': '', 'icon': 'alert-circle',
-            'icon_color': [0.8, 0, 0, 1], 'bg_color': [1, 1, 1, 1],
-            'is_local': False, 'key': '', 'raw_data': None,
+            }
         })
-        self._preserve_rv_scroll_on_append(self.rv_history, list(self.history_rv_data), reset=True)
+        self.history_list_source = entries
+        self.history_page_offset = 0
+        self.is_loading_more_history = False
+        self.load_more_history(reset=True)
 
     def handle_pending_item(self, key: str):
         from kivy.uix.recycleboxlayout import RecycleBoxLayout
@@ -12946,11 +13931,11 @@ class RestaurantApp(MDApp):
                 return
             self.notify('Supprimé avec succès', 'success')
             self.fetch_admin_stats(show_notification=False)
-            if getattr(self, 'pending_dialog', None):
+            if getattr(self, 'pending_dialog', None) and self.pending_dialog.parent:
                 self.refresh_history_list()
-            if getattr(self, 'entity_hist_dialog', None) and getattr(self, 'history_target_entity', None):
+            if getattr(self, 'entity_hist_dialog', None) and self.entity_hist_dialog.parent and getattr(self, 'history_target_entity', None):
                 self.filter_entity_history_list('auj')
-            if getattr(self, 'mgmt_dialog', None):
+            if getattr(self, 'mgmt_dialog', None) and self.mgmt_dialog.parent:
                 self.fetch_entities(self.current_entity_type_mgmt)
 
         def _on_fail(req, err):
@@ -13134,19 +14119,29 @@ class RestaurantApp(MDApp):
 
 # ================= 8. RAPPORT D'ERREURS GLOBAL & POINT D'ENTRÉE ===========================
 
-def send_error_to_telegram(error_traceback: str, error_type: str = 'Crash Application'):
-    if 'GITHUB_SECRET' in TELEGRAM_BOT_TOKEN:
+def send_error_to_telegram(error_traceback: str, error_type: str = 'Erreur Système'):
+    if 'GITHUB_SECRET' in TELEGRAM_BOT_TOKEN or 'GITHUB_SECRET' in TELEGRAM_ADMIN_ID:
         return
 
     def _worker():
         device_id = get_device_id_str()
-        safe_tb = error_traceback[-3500:] if len(error_traceback) > 3500 else error_traceback
+        err_type_map = {
+            'Console Exception Hook': 'Exception Non Gérée (Console)',
+            'App Critical Crash': "Arrêt Critique de l'Application",
+            'Crash Application': "Arrêt Critique de l'Application",
+        }
+        error_type_fr = err_type_map.get(str(error_type), str(error_type))
+        time_now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        safe_tb = str(error_traceback or '').replace('```', "'''")
+        if len(safe_tb) > 3500:
+            safe_tb = '... [TRONQUÉ] ...\n' + safe_tb[-3500:]
         msg = (
-            f'🚨 **CRASH REPORT - MagPro Resto** 🚨\n\n'
-            f'📱 **Appareil :** `{device_id}`\n'
-            f'⏰ **Heure :** `{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}`\n'
-            f'📌 **Type :** {error_type}\n\n'
-            f'```python\n{safe_tb}\n```'
+            f"🚨 *RAPPORT D'ERREUR - {APP_NAME}* 🚨\n\n"
+            f"🏷 *Version :* `v{APP_VERSION}`\n"
+            f"📱 *Appareil :* `{device_id}`\n"
+            f"⏰ *Heure :* `{time_now}`\n"
+            f"📌 *Type :* {error_type_fr}\n\n"
+            f"🛠 *Détails :*\n```python\n{safe_tb}\n```"
         )
         try:
             requests.post(
