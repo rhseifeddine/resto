@@ -2974,7 +2974,9 @@ class RestaurantApp(MDApp):
         )
         return lbl
 
-    def _ui_period_tabs(self, on_filter, on_calendar, include_all_time: bool = False):
+    def _ui_period_tabs(self, on_filter, on_calendar, include_all_time: bool = False, include_year: bool = False):
+        pill_font_sp = '10.5sp' if include_year else '11sp'
+
         class _PeriodPill(MDCard):
             text = StringProperty('')
             text_color = ColorProperty([0.35, 0.38, 0.45, 1])
@@ -2986,11 +2988,11 @@ class RestaurantApp(MDApp):
                 self.radius = [9]
                 self.elevation = 0
                 self.ripple_behavior = True
-                self.padding = [dp(2), 0]
+                self.padding = [dp(1 if include_year else 2), 0]
                 self._lbl = MDLabel(
                     text=self.text,
                     bold=True,
-                    font_size='11sp',
+                    font_size=pill_font_sp,
                     halign='center',
                     valign='middle',
                     max_lines=1,
@@ -3014,7 +3016,7 @@ class RestaurantApp(MDApp):
             line_color=(0.88, 0.90, 0.94, 1),
             line_width=1,
             padding=dp(4),
-            spacing=dp(4),
+            spacing=dp(3 if include_year else 4),
         )
         btns = {
             'auj': _PeriodPill(text='AUJ', on_release=lambda x: on_filter('auj')),
@@ -3023,6 +3025,9 @@ class RestaurantApp(MDApp):
             'mois': _PeriodPill(text='MOI', on_release=lambda x: on_filter('mois')),
         }
         order = ['auj', 'hier', 'semaine', 'mois']
+        if include_year:
+            btns['annee'] = _PeriodPill(text='ANN', on_release=lambda x: on_filter('annee'))
+            order.append('annee')
         if include_all_time:
             btns['tout'] = _PeriodPill(text='TOU', on_release=lambda x: on_filter('tout'))
             order.append('tout')
@@ -6338,6 +6343,7 @@ class RestaurantApp(MDApp):
                 on_filter=self.filter_admin_stats,
                 on_calendar=self.open_admin_stats_date_picker,
                 include_all_time=True,
+                include_year=True,
             )
             tabs_container.md_bg_color = (1, 1, 1, 0.92)
             tabs_container.line_color = (0.82, 0.80, 0.93, 1)
@@ -6561,6 +6567,10 @@ class RestaurantApp(MDApp):
             start_d = today.replace(day=1)
             if getattr(self, 'lbl_dashboard_date', None):
                 self.lbl_dashboard_date.text = 'Tableau de Bord (Ce mois)'
+        elif filter_type == 'annee':
+            start_d = today.replace(month=1, day=1)
+            if getattr(self, 'lbl_dashboard_date', None):
+                self.lbl_dashboard_date.text = f'Tableau de Bord (Année {today.year})'
         elif filter_type == 'tout':
             start_d = datetime.strptime('2000-01-01', '%Y-%m-%d').date()
             if getattr(self, 'lbl_dashboard_date', None):
@@ -6648,6 +6658,341 @@ class RestaurantApp(MDApp):
             self.lbl_total_dette.text = FinancialEngine.format_money(supp_debts)
         if show_notification:
             self.notify('Statistiques mises à jour', 'success')
+
+    def _pick_product_image_from_device(self, source_mode: str, on_picked):
+        import io
+        from PIL import Image, ImageOps
+
+        cache_dir = self.image_cache.cache_dir if getattr(self, 'image_cache', None) else os.path.join(self.data_dir, 'image_cache')
+        os.makedirs(cache_dir, exist_ok=True)
+        out_path = os.path.join(cache_dir, f'tmp_pick_{int(time.time() * 1000)}_{random.randint(100, 999)}.jpg')
+
+        def _process_and_finish(raw_bytes=None, src_file: str = ''):
+            try:
+                if raw_bytes is not None:
+                    src_obj = io.BytesIO(raw_bytes)
+                elif src_file and os.path.exists(src_file) and os.path.getsize(src_file) > 0:
+                    src_obj = src_file
+                else:
+                    Clock.schedule_once(lambda dt: self.notify("Impossible de lire l'image sélectionnée.", 'error'), 0)
+                    return
+
+                with Image.open(src_obj) as im:
+                    im = ImageOps.exif_transpose(im)
+                    if im.mode in ('RGBA', 'P', 'LA'):
+                        if im.mode == 'P':
+                            im = im.convert('RGBA')
+                        bg = Image.new('RGB', im.size, (255, 255, 255))
+                        if im.mode in ('RGBA', 'LA'):
+                            bg.paste(im, mask=im.split()[-1])
+                        else:
+                            bg.paste(im)
+                        im = bg
+                    elif im.mode != 'RGB':
+                        im = im.convert('RGB')
+                    im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+                    im.save(out_path, format='JPEG', quality=85, optimize=True)
+
+                Clock.schedule_once(lambda dt: on_picked(out_path), 0)
+            except Exception as exc:
+                Clock.schedule_once(lambda dt, e=exc: self.notify(f'Image invalide : {e}', 'error'), 0)
+
+        if platform == 'android':
+            try:
+                from android import activity as android_activity
+                from jnius import autoclass, cast
+
+                Intent = autoclass('android.content.Intent')
+                StringCls = autoclass('java.lang.String')
+                act = PythonActivity.mActivity if PythonActivity is not None else autoclass('org.kivy.android.PythonActivity').mActivity
+                if act is None:
+                    self.notify('Activité Android indisponible.', 'error')
+                    return
+
+                def _read_uri_bytes(uri_obj) -> bytes:
+                    resolver = act.getContentResolver()
+                    stream = resolver.openInputStream(uri_obj)
+                    if stream is None:
+                        return b''
+                    try:
+                        baos = autoclass('java.io.ByteArrayOutputStream')()
+                        buf = autoclass('java.lang.reflect.Array').newInstance(autoclass('java.lang.Byte').TYPE, 16384)
+                        while True:
+                            n = stream.read(buf)
+                            if n <= 0:
+                                break
+                            baos.write(buf, 0, n)
+                        return bytes(baos.toByteArray())
+                    finally:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+
+                if source_mode == 'camera':
+                    def _launch_camera():
+                        try:
+                            version_cls = autoclass('android.os.Build$VERSION')
+                            MediaStore = autoclass('android.provider.MediaStore')
+                            req_id = 7402
+                            state = {'uri': None, 'file_path': ''}
+
+                            if version_cls.SDK_INT >= 29:
+                                MediaImages = autoclass('android.provider.MediaStore$Images$Media')
+                                MediaColumns = autoclass('android.provider.MediaStore$MediaColumns')
+                                ContentValues = autoclass('android.content.ContentValues')
+                                Environment = autoclass('android.os.Environment')
+                                vals = ContentValues()
+                                vals.put(MediaColumns.DISPLAY_NAME, f'magpro_cam_{int(time.time())}.jpg')
+                                vals.put(MediaColumns.MIME_TYPE, 'image/jpeg')
+                                vals.put(MediaColumns.RELATIVE_PATH, f'{Environment.DIRECTORY_PICTURES}/MagPro_Tmp')
+                                cam_uri = act.getContentResolver().insert(MediaImages.EXTERNAL_CONTENT_URI, vals)
+                                if cam_uri is None:
+                                    self.notify("Impossible d'ouvrir l'appareil photo.", 'error')
+                                    return
+                                state['uri'] = cam_uri
+                            else:
+                                strict = autoclass('android.os.StrictMode')
+                                strict.setVmPolicy(autoclass('android.os.StrictMode$VmPolicy$Builder')().build())
+                                ext_cache = act.getExternalCacheDir()
+                                tmp_dir = ext_cache.getAbsolutePath() if ext_cache is not None else self.user_data_dir
+                                cam_path = os.path.join(tmp_dir, f'cam_tmp_{int(time.time() * 1000)}.jpg')
+                                state['file_path'] = cam_path
+                                state['uri'] = autoclass('android.net.Uri').fromFile(autoclass('java.io.File')(cam_path))
+
+                            def _on_cam_res(req_code, res_code, intent_data):
+                                if req_code != req_id:
+                                    return
+                                try:
+                                    android_activity.unbind(on_activity_result=_on_cam_res)
+                                except Exception:
+                                    pass
+                                if res_code != -1:
+                                    if version_cls.SDK_INT >= 29 and state['uri'] is not None:
+                                        try:
+                                            act.getContentResolver().delete(state['uri'], None, None)
+                                        except Exception:
+                                            pass
+                                    elif state['file_path'] and os.path.exists(state['file_path']):
+                                        try:
+                                            os.remove(state['file_path'])
+                                        except Exception:
+                                            pass
+                                    return
+
+                                def _cam_worker():
+                                    try:
+                                        if version_cls.SDK_INT >= 29 and state['uri'] is not None:
+                                            raw = _read_uri_bytes(state['uri'])
+                                            try:
+                                                act.getContentResolver().delete(state['uri'], None, None)
+                                            except Exception:
+                                                pass
+                                            _process_and_finish(raw_bytes=raw)
+                                        else:
+                                            fp = state['file_path']
+                                            _process_and_finish(src_file=fp)
+                                            if fp and os.path.exists(fp):
+                                                try:
+                                                    os.remove(fp)
+                                                except Exception:
+                                                    pass
+                                    except Exception as ex:
+                                        Clock.schedule_once(lambda dt, e=ex: self.notify(f'Erreur caméra : {e}', 'error'), 0)
+
+                                threading.Thread(target=_cam_worker, daemon=True).start()
+
+                            android_activity.bind(on_activity_result=_on_cam_res)
+                            cam_intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+                            cam_intent.putExtra(MediaStore.EXTRA_OUTPUT, cast('android.os.Parcelable', state['uri']))
+                            cam_intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            act.startActivityForResult(cam_intent, req_id)
+                        except Exception as ex:
+                            self.notify(f'Erreur caméra : {ex}', 'error')
+
+                    from android.permissions import Permission, check_permission, request_permissions
+                    if check_permission(Permission.CAMERA):
+                        _launch_camera()
+                    else:
+                        request_permissions(
+                            [Permission.CAMERA],
+                            lambda p, g: Clock.schedule_once(
+                                lambda dt: _launch_camera() if (g and g[0]) else self.notify('Permission caméra refusée.', 'error'),
+                                0.1,
+                            ),
+                        )
+                    return
+
+                req_id = 7401
+
+                def _on_gal_res(req_code, res_code, intent_data):
+                    if req_code != req_id:
+                        return
+                    try:
+                        android_activity.unbind(on_activity_result=_on_gal_res)
+                    except Exception:
+                        pass
+                    if res_code != -1 or intent_data is None:
+                        return
+                    uri = intent_data.getData()
+                    if uri is None:
+                        return
+
+                    def _gal_worker():
+                        try:
+                            raw = _read_uri_bytes(uri)
+                            _process_and_finish(raw_bytes=raw)
+                        except Exception as ex:
+                            Clock.schedule_once(lambda dt, e=ex: self.notify(f'Erreur lecture image : {e}', 'error'), 0)
+
+                    threading.Thread(target=_gal_worker, daemon=True).start()
+
+                android_activity.bind(on_activity_result=_on_gal_res)
+                gal_intent = Intent(Intent.ACTION_GET_CONTENT)
+                gal_intent.setType('image/*')
+                gal_intent.addCategory(Intent.CATEGORY_OPENABLE)
+                act.startActivityForResult(Intent.createChooser(gal_intent, StringCls('Choisir une image')), req_id)
+            except Exception as exc:
+                self.notify(f'Erreur sélection image : {exc}', 'error')
+            return
+
+        if platform == 'win':
+            def _win_pick_worker():
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+
+                    class OPENFILENAMEW(ctypes.Structure):
+                        _fields_ = [
+                            ('lStructSize', wintypes.DWORD),
+                            ('hwndOwner', wintypes.HWND),
+                            ('hInstance', wintypes.HINSTANCE),
+                            ('lpstrFilter', wintypes.LPCWSTR),
+                            ('lpstrCustomFilter', wintypes.LPWSTR),
+                            ('nMaxCustFilter', wintypes.DWORD),
+                            ('nFilterIndex', wintypes.DWORD),
+                            ('lpstrFile', wintypes.LPWSTR),
+                            ('nMaxFile', wintypes.DWORD),
+                            ('lpstrFileTitle', wintypes.LPWSTR),
+                            ('nMaxFileTitle', wintypes.DWORD),
+                            ('lpstrInitialDir', wintypes.LPCWSTR),
+                            ('lpstrTitle', wintypes.LPCWSTR),
+                            ('Flags', wintypes.DWORD),
+                            ('nFileOffset', wintypes.WORD),
+                            ('nFileExtension', wintypes.WORD),
+                            ('lpstrDefExt', wintypes.LPCWSTR),
+                            ('lCustData', wintypes.LPARAM),
+                            ('lpfnHook', ctypes.c_void_p),
+                            ('lpTemplateName', wintypes.LPCWSTR),
+                            ('pvReserved', ctypes.c_void_p),
+                            ('dwReserved', wintypes.DWORD),
+                            ('FlagsEx', wintypes.DWORD),
+                        ]
+
+                    buf = ctypes.create_unicode_buffer(1024)
+                    ofn = OPENFILENAMEW()
+                    ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+                    ofn.hwndOwner = None
+                    ofn.lpstrFilter = 'Images (*.png;*.jpg;*.jpeg;*.webp;*.bmp)\x00*.png;*.jpg;*.jpeg;*.webp;*.bmp\x00Tous (*.*)\x00*.*\x00\x00'
+                    ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
+                    ofn.nMaxFile = 1024
+                    ofn.lpstrTitle = 'Choisir une image du plat'
+                    ofn.Flags = 0x00001000 | 0x00000800 | 0x00000008
+                    if ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
+                        chosen = buf.value
+                        if chosen:
+                            _process_and_finish(src_file=chosen)
+                except Exception as exc:
+                    Clock.schedule_once(lambda dt, e=exc: self.notify(f'Erreur sélection image : {e}', 'error'), 0)
+
+            threading.Thread(target=_win_pick_worker, daemon=True).start()
+            return
+
+        from kivy.uix.filechooser import FileChooserIconView
+        fc_box = MDBoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, height=min(dp(440), Window.height * 0.72))
+        fc = FileChooserIconView(path=os.path.expanduser('~'), filters=['*.png', '*.jpg', '*.jpeg', '*.webp', '*.bmp'])
+        fc_box.add_widget(fc)
+        fc_dlg_ref = {'dlg': None}
+
+        def _confirm_fc(*_):
+            if fc.selection:
+                chosen = fc.selection[0]
+                if fc_dlg_ref['dlg']:
+                    fc_dlg_ref['dlg'].dismiss()
+                threading.Thread(target=lambda: _process_and_finish(src_file=chosen), daemon=True).start()
+
+        fc_btns = MDBoxLayout(orientation='horizontal', spacing=dp(8), size_hint=(1, None), height=dp(44))
+        fc_btns.add_widget(self._ui_card_btn('ANNULER', (0.92, 0.93, 0.95, 1), text_color=(0.35, 0.35, 0.4, 1), size_hint_x=0.45, height=44, on_release=lambda *a: fc_dlg_ref['dlg'].dismiss() if fc_dlg_ref['dlg'] else None))
+        fc_btns.add_widget(self._ui_card_btn('CHOISIR', (0.09, 0.44, 0.84, 1), icon='check', size_hint_x=0.55, height=44, on_release=_confirm_fc))
+        fc_box.add_widget(fc_btns)
+        fc_dlg = MDDialog(title='Choisir une image', type='custom', content_cls=fc_box, size_hint=(0.94, None), radius=[18, 18, 18, 18], buttons=[])
+        fc_dlg_ref['dlg'] = fc_dlg
+        self._fit_dialog(fc_dlg)
+        fc_dlg.open()
+
+    def _upload_product_image_to_server(self, local_img_path: str, filename: str, on_done, product_id: str = ''):
+        import shutil
+
+        if not local_img_path or not os.path.exists(local_img_path):
+            on_done(False, '', 'Fichier image local introuvable.')
+            return
+
+        url = f'{self.api_base}/api/upload_image'
+        headers = {'User-Agent': 'MagProRestoMobile/Android'}
+        if getattr(self, 'store', None) and self.store.exists('config'):
+            pin = str(self.store.get('config').get('server_pin', '') or '').strip()
+            if pin:
+                headers['X-Server-PIN'] = pin
+
+        primary_key, _ = self.image_cache.build_server_keys(
+            self.local_server_ip,
+            self.external_server_ip,
+            self.active_server_ip,
+        )
+
+        def _worker():
+            try:
+                with open(local_img_path, 'rb') as img_fp:
+                    resp = requests.post(
+                        url,
+                        files={'image': (filename, img_fp, 'image/jpeg')},
+                        data={'filename': filename},
+                        headers=headers,
+                        timeout=(10, 35),
+                        verify=False,
+                    )
+                res_json = {}
+                try:
+                    res_json = resp.json() if resp.content else {}
+                except Exception:
+                    res_json = {}
+
+                if resp.status_code == 200 and isinstance(res_json, dict) and res_json.get('status') == 'success':
+                    final_name = str(res_json.get('filename') or filename).strip()
+                    if product_id and getattr(self, 'image_cache', None):
+                        try:
+                            safe_name = urllib.parse.quote(final_name)
+                            cached_target = self.image_cache.get_cache_path(primary_key, str(product_id), safe_name)
+                            if cached_target:
+                                tmp_cache = f'{cached_target}.tmp'
+                                shutil.copyfile(local_img_path, tmp_cache)
+                                os.replace(tmp_cache, cached_target)
+                                self.image_cache.clean_old_versions(primary_key, str(product_id), os.path.basename(cached_target))
+                                self.image_cache.register_cached_path(primary_key, str(product_id), final_name, cached_target)
+                        except Exception:
+                            pass
+                    Clock.schedule_once(lambda dt: on_done(True, final_name, ''), 0)
+                    return
+
+                raw_err = res_json.get('message', '') if isinstance(res_json, dict) else f'Erreur HTTP {resp.status_code}'
+                err_msg = ServerProtocol.translate_server_error_fr(raw_err or f'Erreur serveur ({resp.status_code})')
+                Clock.schedule_once(lambda dt, m=err_msg: on_done(False, '', m), 0)
+            except requests.exceptions.Timeout:
+                Clock.schedule_once(lambda dt: on_done(False, '', "Délai dépassé lors de l'envoi de l'image."), 0)
+            except Exception as exc:
+                Clock.schedule_once(lambda dt, e=exc: on_done(False, '', f'Erreur réseau : {e}'), 0)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def open_menu_browser(self, instance=None):
         try:
@@ -8941,10 +9286,153 @@ class RestaurantApp(MDApp):
             except Exception:
                 pass
 
+        from kivy.graphics import Color, Line, RoundedRectangle
+
         sorted_addons = sorted(
             addons_list,
             key=lambda a: str(a.get('name', '') or '').strip().lower(),
         )
+
+        current_name = str(item.get('name', '') or '').strip()
+        raw_parts = [p.strip() for p in current_name.split(' + ') if p.strip()]
+        base_part = raw_parts[0] if raw_parts else current_name
+        extra_parts = raw_parts[1:]
+
+        managed_names_lower = {str(a.get('name', '') or '').strip().lower() for a in sorted_addons}
+        unmanaged_parts = [seg for seg in extra_parts if seg.lower() not in managed_names_lower]
+
+        old_counts = {}
+        staged_counts = {}
+        addons_by_key = {}
+        for idx_a, addon in enumerate(sorted_addons):
+            a_name = str(addon.get('name', '') or '').strip()
+            a_name_low = a_name.lower()
+            a_key = str(addon.get('id', f'name_{idx_a}_{a_name}'))
+            addons_by_key[a_key] = addon
+            cnt_init = sum(1 for seg in extra_parts if seg.lower() == a_name_low)
+            old_counts[a_key] = cnt_init
+            if cnt_init > 0:
+                staged_counts[a_key] = cnt_init
+
+        class _AddonActionBtn(MDFloatLayout):
+            def __init__(self, icon_name, bg_col, border_col, icon_col, size_dp=38, radius=10, icon_size='19sp', on_tap=None, **kwargs):
+                super().__init__(size_hint=(None, None), size=(dp(size_dp), dp(size_dp)), **kwargs)
+                self._bg_col = bg_col
+                self._radius = dp(radius)
+                self._on_tap = on_tap
+                self._touch_start = None
+                with self.canvas.before:
+                    self._c_bg = Color(*bg_col)
+                    self._r_bg = RoundedRectangle(pos=self.pos, size=self.size, radius=[self._radius])
+                    self._c_bd = Color(*border_col)
+                    self._l_bd = Line(rounded_rectangle=(self.x, self.y, self.width, self.height, self._radius), width=1.1)
+                self.bind(pos=self._sync_canvas, size=self._sync_canvas)
+                self._ico = MDIcon(
+                    icon=icon_name,
+                    theme_text_color='Custom',
+                    text_color=icon_col,
+                    font_size=icon_size,
+                    size_hint=(None, None),
+                    size=(dp(22), dp(22)),
+                    halign='center',
+                    valign='middle',
+                    pos_hint={'center_x': 0.5, 'center_y': 0.5},
+                )
+                self.add_widget(self._ico)
+
+            def _sync_canvas(self, *_):
+                self._r_bg.pos = self.pos
+                self._r_bg.size = self.size
+                self._l_bd.rounded_rectangle = (self.x, self.y, self.width, self.height, self._radius)
+
+            def on_touch_down(self, touch):
+                if self.disabled or self.opacity == 0 or not self.collide_point(*touch.pos):
+                    return False
+                self._touch_start = touch.pos
+                self._c_bg.rgba = (self._bg_col[0] * 0.90, self._bg_col[1] * 0.90, self._bg_col[2] * 0.90, 1)
+                touch.grab(self)
+                return True
+
+            def on_touch_move(self, touch):
+                if touch.grab_current is self:
+                    if self._touch_start and (abs(touch.x - self._touch_start[0]) > dp(14) or abs(touch.y - self._touch_start[1]) > dp(14)):
+                        self._touch_start = None
+                        self._c_bg.rgba = self._bg_col
+                    return True
+                return False
+
+            def on_touch_up(self, touch):
+                if touch.grab_current is not self:
+                    return False
+                touch.ungrab(self)
+                self._c_bg.rgba = self._bg_col
+                start = self._touch_start
+                self._touch_start = None
+                if start and abs(touch.x - start[0]) <= dp(14) and abs(touch.y - start[1]) <= dp(14) and self.collide_point(*touch.pos):
+                    if self._on_tap:
+                        self._on_tap()
+                return True
+
+        class _AddonRowCard(MDBoxLayout):
+            def __init__(self, on_card_tap, action_btns, **kwargs):
+                super().__init__(**kwargs)
+                self._on_card_tap = on_card_tap
+                self._action_btns = action_btns
+                self._touch_start = None
+                self._base_bg = (0.985, 0.99, 1.0, 1)
+                self._base_bd = (0.87, 0.89, 0.94, 1)
+                self._bd_width = 1.1
+                with self.canvas.before:
+                    self._c_bg = Color(*self._base_bg)
+                    self._r_bg = RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(13)])
+                    self._c_bd = Color(*self._base_bd)
+                    self._l_bd = Line(rounded_rectangle=(self.x, self.y, self.width, self.height, dp(13)), width=self._bd_width)
+                self.bind(pos=self._sync_canvas, size=self._sync_canvas)
+
+            def _sync_canvas(self, *_):
+                self._r_bg.pos = self.pos
+                self._r_bg.size = self.size
+                self._l_bd.width = self._bd_width
+                self._l_bd.rounded_rectangle = (self.x, self.y, self.width, self.height, dp(13))
+
+            def set_visual_style(self, bg_col, bd_col, bd_width):
+                self._base_bg = bg_col
+                self._base_bd = bd_col
+                self._bd_width = bd_width
+                self._c_bg.rgba = bg_col
+                self._c_bd.rgba = bd_col
+                self._l_bd.width = bd_width
+
+            def on_touch_down(self, touch):
+                if self.disabled or not self.collide_point(*touch.pos):
+                    return False
+                for b in self._action_btns:
+                    if not b.disabled and b.opacity > 0 and b.collide_point(*touch.pos):
+                        return b.on_touch_down(touch)
+                self._touch_start = touch.pos
+                self._c_bg.rgba = (0.86, 0.94, 1.0, 1)
+                touch.grab(self)
+                return True
+
+            def on_touch_move(self, touch):
+                if touch.grab_current is self:
+                    if self._touch_start and (abs(touch.x - self._touch_start[0]) > dp(14) or abs(touch.y - self._touch_start[1]) > dp(14)):
+                        self._touch_start = None
+                        self._c_bg.rgba = self._base_bg
+                    return True
+                return False
+
+            def on_touch_up(self, touch):
+                if touch.grab_current is not self:
+                    return False
+                touch.ungrab(self)
+                start = self._touch_start
+                self._touch_start = None
+                self._c_bg.rgba = self._base_bg
+                if start and abs(touch.x - start[0]) <= dp(14) and abs(touch.y - start[1]) <= dp(14) and self.collide_point(*touch.pos):
+                    if self._on_card_tap:
+                        self._on_card_tap()
+                return True
 
         content = MDBoxLayout(
             orientation='vertical',
@@ -8978,7 +9466,7 @@ class RestaurantApp(MDApp):
             )
         )
         sub_lbl = self._ui_wrap_label(
-            self.fix_text(str(item.get('name', '') or '')),
+            self.fix_text(base_part),
             font_style='Caption',
             bold=True,
             theme_color='Secondary',
@@ -8990,109 +9478,364 @@ class RestaurantApp(MDApp):
         content.add_widget(hdr_row)
         content.add_widget(MDSeparator(height=dp(1), color=(0.89, 0.91, 0.94, 1)))
 
-        scroll_h = min(dp(390), Window.height * 0.54, max(dp(74), len(sorted_addons) * dp(70)))
-        scroll = MDScrollView(size_hint_y=None, height=scroll_h, bar_width=dp(3))
+        hint_lbl = MDLabel(
+            text='TOUCHEZ POUR AJOUTER (x2 x3 ...)',
+            font_style='Caption',
+            bold=True,
+            theme_text_color='Secondary',
+            halign='center',
+            size_hint_y=None,
+            height=dp(18),
+        )
+        content.add_widget(hint_lbl)
+
+        est_rows_h = len(sorted_addons) * dp(66) + max(0, len(sorted_addons) - 1) * dp(8) + dp(8)
+        max_scroll_h = min(dp(360), Window.height * 0.46)
+        scroll_h = min(max_scroll_h, max(dp(68), est_rows_h))
+        scroll = MDScrollView(size_hint_y=None, height=scroll_h, bar_width=0, do_scroll_y=False, scroll_distance=dp(10), scroll_timeout=120)
         list_layout = MDBoxLayout(orientation='vertical', adaptive_height=True, spacing=dp(8), padding=[dp(2), dp(2), dp(2), dp(4)])
 
-        current_name = str(item.get('name', '')).strip()
-        for addon in sorted_addons:
-            addon_name = str(addon.get('name', '')).strip()
-            addon_price = float(addon.get('price', 0) or 0)
-            suffix = f' + {addon_name}'
-            is_added = current_name.endswith(suffix) or f'{suffix} + ' in current_name
+        def _sync_scroll(*_):
+            can_scroll = list_layout.height > (scroll.height + dp(2))
+            scroll.do_scroll_y = can_scroll
+            scroll.bar_width = dp(3) if can_scroll else 0
+            if not can_scroll:
+                scroll.scroll_y = 1.0
 
-            card = MDCard(
-                orientation='horizontal',
-                size_hint_y=None,
-                adaptive_height=True,
-                padding=[dp(10), dp(9)],
-                spacing=dp(10),
-                radius=[13],
-                md_bg_color=(0.90, 0.98, 0.92, 1) if is_added else (0.98, 0.98, 0.99, 1),
-                line_color=(0.04, 0.62, 0.25, 0.55) if is_added else (0.87, 0.89, 0.94, 1),
-                line_width=1.2 if is_added else 1,
-                elevation=0,
-                ripple_behavior=True,
-                on_release=lambda x, a=addon: self.toggle_addon(item, a, self.addons_dialog, card_widget),
-            )
-            card.add_widget(
-                self._ui_icon_pill(
-                    'minus-circle-outline' if is_added else 'plus-circle-outline',
-                    (1, 0.91, 0.91, 1) if is_added else (0.90, 0.98, 0.92, 1),
-                    (0.82, 0.14, 0.14, 1) if is_added else (0.04, 0.58, 0.22, 1),
-                    size_dp=36,
-                    radius=10,
-                    icon_size='20sp',
-                )
-            )
+        list_layout.bind(height=_sync_scroll)
+        scroll.bind(height=_sync_scroll)
 
-            mid_box = MDBoxLayout(orientation='vertical', size_hint_x=1, adaptive_height=True, spacing=dp(2), pos_hint={'center_y': 0.5})
-            name_w = self._ui_wrap_label(
-                self.fix_text(addon_name),
-                font_style='Subtitle2',
-                bold=True,
-                theme_color='Primary',
-                min_h=20,
-            )
-            name_w.max_lines = 2
-            mid_box.add_widget(name_w)
-            if is_added:
-                mid_box.add_widget(
-                    MDLabel(
-                        text='Déjà ajouté (appuyer pour retirer)',
-                        font_style='Caption',
-                        bold=True,
-                        theme_text_color='Custom',
-                        text_color=(0.04, 0.56, 0.22, 1),
-                        size_hint_y=None,
-                        height=dp(15),
-                    )
-                )
-            card.add_widget(mid_box)
+        summary_card = MDCard(
+            orientation='horizontal',
+            size_hint=(1, None),
+            height=dp(36),
+            radius=[10],
+            elevation=0,
+            md_bg_color=(0.95, 0.96, 0.98, 1),
+            line_color=(0.86, 0.88, 0.93, 1),
+            line_width=1,
+            padding=[dp(10), 0],
+        )
+        summary_lbl = MDLabel(
+            text='Aucun supplément sélectionné',
+            font_style='Caption',
+            bold=True,
+            theme_text_color='Secondary',
+            halign='center',
+            valign='middle',
+        )
+        summary_card.add_widget(summary_lbl)
 
-            price_str = 'Gratuit' if addon_price == 0 else f'+{FinancialEngine.format_money(addon_price)}'
-            p_bg = (0.91, 0.95, 1, 1)
-            p_col = (0.09, 0.44, 0.84, 1)
-            p_border = (0.76, 0.86, 0.97, 1)
-            price_pill = MDCard(
-                size_hint=(None, None),
-                height=dp(30),
-                adaptive_width=True,
-                radius=[9],
-                elevation=0,
-                md_bg_color=p_bg,
-                line_color=p_border,
-                line_width=1,
-                padding=[dp(10), 0],
+        row_updaters = {}
+
+        def _refresh_summary():
+            total_cnt = sum(staged_counts.values())
+            total_extra = Decimal('0.00')
+            for k, c in staged_counts.items():
+                if c > 0 and k in addons_by_key:
+                    total_extra += FinancialEngine.to_decimal(addons_by_key[k].get('price', 0)) * Decimal(c)
+            if total_cnt > 0:
+                extra_txt = 'Gratuit' if total_extra <= 0 else f'+{FinancialEngine.format_money(total_extra)}'
+                summary_card.md_bg_color = (0.90, 0.98, 0.92, 1)
+                summary_card.line_color = (0.62, 0.88, 0.70, 1)
+                summary_lbl.theme_text_color = 'Custom'
+                summary_lbl.text_color = (0.04, 0.50, 0.19, 1)
+                summary_lbl.text = f'Sélection : {total_cnt} supplément(s)  |  {extra_txt}'
+                btn_clear_all.disabled = False
+                btn_clear_all.opacity = 1.0
+            else:
+                summary_card.md_bg_color = (0.95, 0.96, 0.98, 1)
+                summary_card.line_color = (0.86, 0.88, 0.93, 1)
+                summary_lbl.theme_text_color = 'Secondary'
+                summary_lbl.text = 'Aucun supplément sélectionné'
+                btn_clear_all.disabled = True
+                btn_clear_all.opacity = 0.45
+
+        def _step_addon(a_key: str, delta: int):
+            cur = int(staged_counts.get(a_key, 0) or 0)
+            nxt = cur + delta
+            if nxt <= 0:
+                staged_counts.pop(a_key, None)
+            elif nxt <= 50:
+                staged_counts[a_key] = nxt
+            else:
+                return
+            if a_key in row_updaters:
+                row_updaters[a_key]()
+            _refresh_summary()
+
+        def _remove_addon(a_key: str):
+            if a_key in staged_counts:
+                staged_counts.pop(a_key, None)
+                if a_key in row_updaters:
+                    row_updaters[a_key]()
+                _refresh_summary()
+
+        def _clear_all():
+            if not staged_counts:
+                return
+            affected = list(staged_counts.keys())
+            staged_counts.clear()
+            for a_key in affected:
+                if a_key in row_updaters:
+                    row_updaters[a_key]()
+            _refresh_summary()
+
+        btn_clear_all = _AddonActionBtn(
+            'trash-can-outline',
+            (1, 0.93, 0.93, 1),
+            (0.94, 0.78, 0.78, 1),
+            (0.82, 0.14, 0.14, 1),
+            size_dp=46,
+            radius=12,
+            icon_size='20sp',
+            on_tap=_clear_all,
+        )
+
+        for idx_a, addon in enumerate(sorted_addons):
+            addon_name = str(addon.get('name', '') or '').strip()
+            a_key = str(addon.get('id', f'name_{idx_a}_{addon_name}'))
+            unit_price = float(addon.get('price', 0) or 0)
+
+            btn_minus = _AddonActionBtn(
+                'minus',
+                (1, 0.96, 0.86, 1),
+                (0.94, 0.80, 0.50, 1),
+                (0.76, 0.44, 0.0, 1),
+                size_dp=36,
+                radius=10,
+                icon_size='19sp',
+                on_tap=lambda k=a_key: _step_addon(k, -1),
                 pos_hint={'center_y': 0.5},
             )
-            price_pill.add_widget(
-                MDLabel(
-                    text=price_str,
-                    bold=True,
-                    font_style='Caption',
-                    font_size='12sp',
-                    theme_text_color='Custom',
-                    text_color=p_col,
-                    halign='center',
-                    valign='middle',
-                    adaptive_width=True,
-                )
+            btn_del = _AddonActionBtn(
+                'trash-can-outline',
+                (1, 0.91, 0.91, 1),
+                (0.94, 0.72, 0.72, 1),
+                (0.82, 0.14, 0.14, 1),
+                size_dp=36,
+                radius=10,
+                icon_size='18sp',
+                on_tap=lambda k=a_key: _remove_addon(k),
+                pos_hint={'center_y': 0.5},
             )
-            card.add_widget(price_pill)
+
+            card = _AddonRowCard(
+                on_card_tap=lambda k=a_key: _step_addon(k, 1),
+                action_btns=(btn_minus, btn_del),
+                orientation='horizontal',
+                size_hint=(1, None),
+                height=dp(66),
+                padding=[dp(10), dp(6)],
+                spacing=dp(10),
+            )
+
+            left_badge = MDFloatLayout(size_hint=(None, None), size=(dp(36), dp(36)), pos_hint={'center_y': 0.5})
+            with left_badge.canvas.before:
+                c_lb_bg = Color(0.90, 0.98, 0.92, 1)
+                r_lb_bg = RoundedRectangle(pos=left_badge.pos, size=left_badge.size, radius=[dp(10)])
+
+            def _sync_lb(inst, val, rect=r_lb_bg):
+                rect.pos = inst.pos
+                rect.size = inst.size
+
+            left_badge.bind(pos=_sync_lb, size=_sync_lb)
+
+            badge_ico = MDIcon(
+                icon='plus-circle-outline',
+                theme_text_color='Custom',
+                text_color=(0.04, 0.58, 0.22, 1),
+                font_size='20sp',
+                size_hint=(None, None),
+                size=(dp(22), dp(22)),
+                halign='center',
+                valign='middle',
+                pos_hint={'center_x': 0.5, 'center_y': 0.5},
+            )
+            badge_cnt_lbl = MDLabel(
+                text='',
+                font_size='13sp',
+                bold=True,
+                theme_text_color='Custom',
+                text_color=(1, 1, 1, 1),
+                halign='center',
+                valign='middle',
+                pos_hint={'center_x': 0.5, 'center_y': 0.5},
+                opacity=0,
+            )
+            left_badge.add_widget(badge_ico)
+            left_badge.add_widget(badge_cnt_lbl)
+            card.add_widget(left_badge)
+
+            mid_box = MDBoxLayout(orientation='vertical', size_hint_x=1, size_hint_y=1, spacing=dp(2), padding=[0, dp(2)])
+            name_w = MDLabel(
+                text=self.fix_text(addon_name),
+                font_name='ArabicFont',
+                font_style='Subtitle2',
+                bold=True,
+                theme_text_color='Custom',
+                text_color=(0.1, 0.12, 0.16, 1),
+                halign='left',
+                valign='middle',
+                max_lines=2,
+                shorten=True,
+                shorten_from='right',
+                size_hint_y=1,
+            )
+            name_w.bind(size=lambda inst, val: setattr(inst, 'text_size', val))
+
+            price_lbl = MDLabel(
+                text='Gratuit' if unit_price == 0 else f'+{FinancialEngine.format_money(unit_price)}',
+                font_name='ArabicFont',
+                font_style='Caption',
+                font_size='12.5sp',
+                bold=True,
+                theme_text_color='Custom',
+                text_color=(0.09, 0.44, 0.84, 1),
+                halign='left',
+                valign='middle',
+                size_hint_y=None,
+                height=dp(18),
+            )
+            mid_box.add_widget(name_w)
+            mid_box.add_widget(price_lbl)
+            card.add_widget(mid_box)
+
+            ctrls_box = MDBoxLayout(
+                orientation='horizontal',
+                size_hint=(None, None),
+                size=(dp(78), dp(36)),
+                spacing=dp(6),
+                pos_hint={'center_y': 0.5},
+            )
+            ctrls_box.add_widget(btn_minus)
+            ctrls_box.add_widget(btn_del)
+            card.add_widget(ctrls_box)
+
+            def _make_updater(ak=a_key, up=unit_price, c_card=card, lb_col=c_lb_bg, bi=badge_ico, bcl=badge_cnt_lbl, nw=name_w, pl=price_lbl, cb=ctrls_box, bm=btn_minus, bd=btn_del):
+                def _update():
+                    cnt = int(staged_counts.get(ak, 0) or 0)
+                    if cnt > 0:
+                        c_card.set_visual_style((0.90, 0.98, 0.92, 1), (0.04, 0.62, 0.25, 0.70), 1.5)
+                        lb_col.rgba = (0.04, 0.58, 0.22, 1) if cnt == 1 else (0.02, 0.46, 0.17, 1)
+                        bi.opacity = 0
+                        bcl.text = f'×{cnt}'
+                        bcl.opacity = 1
+                        nw.text_color = (0.04, 0.36, 0.14, 1)
+                        tot_p = up * cnt
+                        pl.text = 'Gratuit' if tot_p <= 0 else f'+{FinancialEngine.format_money(tot_p)}'
+                        pl.text_color = (0.04, 0.54, 0.20, 1)
+                        cb.width = dp(78)
+                        cb.opacity = 1
+                        bm.disabled = False
+                        bm.opacity = 1
+                        bd.disabled = False
+                        bd.opacity = 1
+                    else:
+                        c_card.set_visual_style((0.985, 0.99, 1.0, 1), (0.87, 0.89, 0.94, 1), 1.1)
+                        lb_col.rgba = (0.90, 0.98, 0.92, 1)
+                        bi.opacity = 1
+                        bcl.opacity = 0
+                        nw.text_color = (0.1, 0.12, 0.16, 1)
+                        pl.text = 'Gratuit' if up == 0 else f'+{FinancialEngine.format_money(up)}'
+                        pl.text_color = (0.09, 0.44, 0.84, 1)
+                        cb.width = 0
+                        cb.opacity = 0
+                        bm.disabled = True
+                        bm.opacity = 0
+                        bd.disabled = True
+                        bd.opacity = 0
+
+                return _update
+
+            updater_fn = _make_updater()
+            row_updaters[a_key] = updater_fn
+            updater_fn()
             list_layout.add_widget(card)
 
         scroll.add_widget(list_layout)
         content.add_widget(scroll)
-        content.add_widget(
+        content.add_widget(summary_card)
+
+        def _confirm_addons(*_):
+            if 'original_unit_price' not in item:
+                item['original_unit_price'] = float(item.get('price', 0) or 0)
+            if 'addons_total' not in item:
+                item['addons_total'] = 0.0
+
+            price_delta = 0.0
+            new_addon_segments = []
+            for idx_a, addon in enumerate(sorted_addons):
+                a_name = str(addon.get('name', '') or '').strip()
+                a_key = str(addon.get('id', f'name_{idx_a}_{a_name}'))
+                a_price = float(addon.get('price', 0) or 0)
+                old_c = int(old_counts.get(a_key, 0) or 0)
+                new_c = max(0, int(staged_counts.get(a_key, 0) or 0))
+                delta = new_c - old_c
+                if delta != 0:
+                    price_delta += delta * a_price
+                for _ in range(new_c):
+                    new_addon_segments.append(a_name)
+
+            new_name = ' + '.join([base_part] + unmanaged_parts + new_addon_segments)
+            cur_price = float(item.get('price', 0) or 0)
+            new_price = round(max(0.0, cur_price + price_delta), 6)
+            if FinancialEngine.to_decimal(new_price) >= MAX_AMOUNT_LIMIT:
+                self.notify('Prix total hors limites autorisées.', 'error')
+                return
+
+            cur_addons_total = float(item.get('addons_total', 0) or 0)
+            new_addons_total = cur_addons_total + price_delta
+            if new_addons_total >= 0:
+                item['addons_total'] = round(new_addons_total, 2)
+            else:
+                shortfall = -new_addons_total
+                item['addons_total'] = 0.0
+                item['original_unit_price'] = round(max(0.0, float(item['original_unit_price']) - shortfall), 6)
+
+            item['name'] = new_name
+            item['price'] = new_price
+
+            if getattr(self, 'addons_dialog', None):
+                try:
+                    self.addons_dialog.dismiss()
+                except Exception:
+                    pass
+                self.addons_dialog = None
+
+            if card_widget:
+                card_widget.refresh_card()
+                self.update_cart_totals_live()
+            else:
+                self.refresh_cart_screen_items()
+            self.notify('Suppléments mis à jour ✅', 'success')
+
+        btns_row = MDBoxLayout(orientation='horizontal', spacing=dp(8), size_hint=(1, None), height=dp(46))
+        btns_row.add_widget(
             self._ui_card_btn(
                 'FERMER',
                 (0.92, 0.93, 0.95, 1),
                 text_color=(0.35, 0.35, 0.4, 1),
+                size_hint_x=0.34,
                 height=46,
                 on_release=lambda x: self.addons_dialog.dismiss() if getattr(self, 'addons_dialog', None) else None,
             )
         )
+        btns_row.add_widget(btn_clear_all)
+        btns_row.add_widget(
+            self._ui_card_btn(
+                'VALIDER',
+                (0.04, 0.62, 0.25, 1),
+                icon='check-circle-outline',
+                size_hint_x=0.66,
+                height=46,
+                elevation=1,
+                on_release=_confirm_addons,
+            )
+        )
+        content.add_widget(btns_row)
+
+        _refresh_summary()
 
         self.addons_dialog = MDDialog(
             title='',
@@ -9104,9 +9847,9 @@ class RestaurantApp(MDApp):
         )
         self._fit_dialog(self.addons_dialog, top_pad=14, side_pad=14, bottom_pad=12, spacer_top=0)
         self.addons_dialog.open()
-        Clock.schedule_once(lambda dt: setattr(scroll, 'scroll_y', 1.0), 0.03)
+        Clock.schedule_once(_sync_scroll, 0.05)
 
-    def toggle_addon(self, item: dict, addon: dict, dialog, card_widget=None):
+    def toggle_addon(self, item: dict, addon: dict, dialog, card_widget=None, action: str = 'add'):
         if dialog:
             try:
                 dialog.dismiss()
@@ -9125,11 +9868,17 @@ class RestaurantApp(MDApp):
         current_name = str(item.get('name', '')).strip()
         suffix = f' + {addon_name}'
 
-        if current_name.endswith(suffix) or f'{suffix} + ' in current_name:
-            if f'{suffix} + ' in current_name:
-                item['name'] = current_name.replace(f'{suffix} + ', ' + ', 1).strip()
-            else:
-                item['name'] = current_name[: -len(suffix)].strip()
+        if action == 'remove':
+            parts = [p.strip() for p in current_name.split(' + ') if p.strip()]
+            removed = False
+            for idx in range(len(parts) - 1, 0, -1):
+                if parts[idx].lower() == addon_name.lower():
+                    parts.pop(idx)
+                    removed = True
+                    break
+            if not removed:
+                return
+            item['name'] = ' + '.join(parts)
             cur_addons_total = float(item.get('addons_total', 0) or 0)
             if cur_addons_total >= addon_price:
                 item['addons_total'] = round(cur_addons_total - addon_price, 2)
@@ -9140,9 +9889,13 @@ class RestaurantApp(MDApp):
             item['price'] = round(max(0.0, float(item['price']) - addon_price), 6)
             self.notify(f'Supplément retiré : {addon_name}', 'info')
         else:
+            new_price = round(float(item.get('price', 0) or 0) + addon_price, 6)
+            if FinancialEngine.to_decimal(new_price) >= MAX_AMOUNT_LIMIT:
+                self.notify('Prix total hors limites autorisées.', 'error')
+                return
             item['name'] = f'{current_name}{suffix}' if current_name else addon_name
             item['addons_total'] = round(float(item.get('addons_total', 0) or 0) + addon_price, 2)
-            item['price'] = round(float(item['price']) + addon_price, 6)
+            item['price'] = new_price
             self.notify(f'Supplément ajouté : {addon_name}', 'success')
 
         if card_widget:
@@ -9999,6 +10752,7 @@ class RestaurantApp(MDApp):
             return
 
         is_edit = product is not None
+        prod_id_str = str(product.get('id', '')) if is_edit else ''
         val_name = product.get('name', '') if is_edit else ''
         raw_notes = str(product.get('notes') or '').strip() if is_edit else ''
         if raw_notes.lower() in ('none', 'null'):
@@ -10007,7 +10761,8 @@ class RestaurantApp(MDApp):
         raw_fam = str(product.get('category', '') or '') if is_edit else ''
         val_family = raw_fam if raw_fam and raw_fam.lower() != 'none' else '(Aucune)'
         self.current_selected_family_raw = val_family
-        current_image = product.get('image', '') if is_edit else ''
+        raw_img = str(product.get('image', '') or '').strip() if is_edit else ''
+        current_image = '' if raw_img.lower() in ('none', 'null') else raw_img
         raw_unit = str(product.get('unit', '') or '') if is_edit else ''
 
         def _fmt_price(v):
@@ -10032,7 +10787,7 @@ class RestaurantApp(MDApp):
             orientation='vertical',
             spacing=dp(10),
             size_hint_y=None,
-            height=min(dp(530), Window.height * 0.72),
+            height=min(dp(560), Window.height * 0.78),
             padding=[0, dp(2), 0, dp(4)],
         )
         scroll = MDScrollView(size_hint_y=1, bar_width=dp(3))
@@ -10085,22 +10840,220 @@ class RestaurantApp(MDApp):
         fam_card.add_widget(fam_inner)
         card_info.add_widget(fam_card)
 
-        img_status = 'Image disponible (PC)' if current_image else 'Aucune image'
-        img_color = (0.04, 0.58, 0.22, 1) if current_image else (0.45, 0.48, 0.54, 1)
+        img_state = {
+            'server_image': current_image,
+            'local_temp_path': '',
+            'deleted': False,
+            'zoom_src': '',
+            'poll_ev': None,
+            'poll_tries': 0,
+        }
+        dlg_ref = {'dlg': None, 'closed': False}
+
+        def _cleanup_temp_img():
+            ev = img_state.get('poll_ev')
+            if ev is not None:
+                ev.cancel()
+                img_state['poll_ev'] = None
+            tmp_p = img_state.get('local_temp_path', '')
+            if tmp_p and os.path.exists(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except Exception:
+                    pass
+            img_state['local_temp_path'] = ''
+
         box_img = MDCard(
             orientation='horizontal',
             size_hint=(1, None),
-            height=dp(42),
+            height=dp(68),
             radius=[12],
             elevation=0,
             md_bg_color=(0.96, 0.97, 0.99, 1),
-            line_color=(0.88, 0.90, 0.94, 1),
+            line_color=(0.86, 0.88, 0.93, 1),
             line_width=1,
-            padding=[dp(12), 0],
-            spacing=dp(8),
+            padding=[dp(8), dp(8), dp(8), dp(8)],
+            spacing=dp(10),
         )
-        box_img.add_widget(MDIcon(icon='image-outline', theme_text_color='Custom', text_color=img_color, font_size='20sp', size_hint_x=None, width=dp(22), pos_hint={'center_y': 0.5}))
-        box_img.add_widget(MDLabel(text=img_status, font_style='Caption', bold=True, theme_text_color='Custom', text_color=img_color, valign='middle', pos_hint={'center_y': 0.5}))
+        thumb_card = MDCard(
+            size_hint=(None, None),
+            size=(dp(50), dp(50)),
+            radius=[10],
+            elevation=0,
+            md_bg_color=(0.92, 0.94, 0.98, 1),
+            line_color=(0.84, 0.87, 0.93, 1),
+            line_width=1,
+            pos_hint={'center_y': 0.5},
+            ripple_behavior=True,
+        )
+        thumb_fl = MDFloatLayout()
+        img_icon = MDIcon(
+            icon='image-outline',
+            theme_text_color='Custom',
+            text_color=(0.45, 0.48, 0.54, 1),
+            font_size='24sp',
+            size_hint=(None, None),
+            size=(dp(28), dp(28)),
+            halign='center',
+            valign='middle',
+            pos_hint={'center_x': 0.5, 'center_y': 0.5},
+        )
+        img_preview = FitImage(
+            source='',
+            radius=[9],
+            mipmap=True,
+            opacity=0,
+            pos_hint={'center_x': 0.5, 'center_y': 0.5},
+        )
+        thumb_fl.add_widget(img_icon)
+        thumb_fl.add_widget(img_preview)
+        thumb_card.add_widget(thumb_fl)
+        box_img.add_widget(thumb_card)
+
+        img_text_col = MDBoxLayout(orientation='vertical', size_hint_x=1, adaptive_height=True, spacing=dp(2), pos_hint={'center_y': 0.5})
+        img_text_col.add_widget(MDLabel(text='Image du plat', font_style='Caption', bold=True, theme_text_color='Primary', adaptive_height=True))
+        lbl_img_status = MDLabel(text='', font_style='Caption', bold=True, theme_text_color='Custom', text_color=(0.45, 0.48, 0.54, 1), shorten=True, adaptive_height=True)
+        img_text_col.add_widget(lbl_img_status)
+        box_img.add_widget(img_text_col)
+
+        img_btns_box = MDBoxLayout(orientation='horizontal', adaptive_width=True, spacing=dp(6), pos_hint={'center_y': 0.5})
+        box_img.add_widget(img_btns_box)
+
+        def _on_image_picked(new_local_path: str):
+            old_tmp = img_state.get('local_temp_path', '')
+            if old_tmp and old_tmp != new_local_path and os.path.exists(old_tmp):
+                try:
+                    os.remove(old_tmp)
+                except Exception:
+                    pass
+            img_state['local_temp_path'] = new_local_path
+            img_state['deleted'] = False
+            _refresh_img_ui()
+
+        def _on_delete_img_tap(*args):
+            old_tmp = img_state.get('local_temp_path', '')
+            if old_tmp and os.path.exists(old_tmp):
+                try:
+                    os.remove(old_tmp)
+                except Exception:
+                    pass
+            img_state['local_temp_path'] = ''
+            img_state['deleted'] = True
+            _refresh_img_ui()
+
+        def _on_thumb_tap(*args):
+            if img_state.get('zoom_src'):
+                self.show_zoomed_image(img_state['zoom_src'], self.field_name.get_value().strip() or 'Image du plat')
+            else:
+                self._pick_product_image_from_device('gallery', _on_image_picked)
+
+        thumb_card.bind(on_release=_on_thumb_tap)
+
+        def _refresh_img_ui():
+            has_local = bool(img_state['local_temp_path'] and os.path.exists(img_state['local_temp_path']))
+            has_srv = bool(img_state['server_image'] and not img_state['deleted'])
+            has_any = has_local or has_srv
+
+            preview_src = ''
+            if has_local:
+                preview_src = img_state['local_temp_path']
+                lbl_img_status.text = 'Nouvelle image prête'
+                lbl_img_status.text_color = (0.09, 0.44, 0.84, 1)
+                box_img.md_bg_color = (0.93, 0.96, 1, 1)
+                box_img.line_color = (0.72, 0.83, 0.96, 1)
+            elif has_srv:
+                preview_src = self.ensure_product_image(prod_id_str, img_state['server_image'])
+                lbl_img_status.text = 'Image actuelle'
+                lbl_img_status.text_color = (0.04, 0.58, 0.22, 1)
+                box_img.md_bg_color = (0.93, 0.99, 0.95, 1)
+                box_img.line_color = (0.72, 0.89, 0.77, 1)
+            elif img_state['deleted']:
+                lbl_img_status.text = 'Image supprimée (Enregistrer)'
+                lbl_img_status.text_color = (0.82, 0.14, 0.14, 1)
+                box_img.md_bg_color = (1, 0.95, 0.95, 1)
+                box_img.line_color = (0.94, 0.78, 0.78, 1)
+            else:
+                lbl_img_status.text = 'Aucune image'
+                lbl_img_status.text_color = (0.45, 0.48, 0.54, 1)
+                box_img.md_bg_color = (0.96, 0.97, 0.99, 1)
+                box_img.line_color = (0.86, 0.88, 0.93, 1)
+
+            img_state['zoom_src'] = preview_src
+            if preview_src:
+                img_preview.source = preview_src
+                if getattr(img_preview, '_container', None) is not None and getattr(img_preview._container, 'image', None) is not None:
+                    img_preview.reload()
+                img_preview.opacity = 1
+                img_icon.opacity = 0
+            else:
+                img_preview.source = ''
+                img_preview.opacity = 0
+                img_icon.icon = 'image-check' if has_srv else 'image-outline'
+                img_icon.text_color = (0.04, 0.58, 0.22, 1) if has_srv else (0.45, 0.48, 0.54, 1)
+                img_icon.opacity = 1
+
+            img_btns_box.clear_widgets()
+            img_btns_box.add_widget(
+                self._ui_icon_pill(
+                    'image-edit-outline' if has_any else 'image-plus',
+                    (0.88, 0.94, 1, 1),
+                    (0.09, 0.44, 0.84, 1),
+                    on_release=lambda *a: self._pick_product_image_from_device('gallery', _on_image_picked),
+                    size_dp=36,
+                    radius=10,
+                    icon_size='19sp',
+                    border_color=(0.74, 0.85, 0.97, 1),
+                )
+            )
+            if platform == 'android':
+                img_btns_box.add_widget(
+                    self._ui_icon_pill(
+                        'camera-outline',
+                        (0.90, 0.98, 0.92, 1),
+                        (0.04, 0.58, 0.22, 1),
+                        on_release=lambda *a: self._pick_product_image_from_device('camera', _on_image_picked),
+                        size_dp=36,
+                        radius=10,
+                        icon_size='19sp',
+                        border_color=(0.70, 0.88, 0.75, 1),
+                    )
+                )
+            if has_any:
+                img_btns_box.add_widget(
+                    self._ui_icon_pill(
+                        'trash-can-outline',
+                        (1, 0.92, 0.92, 1),
+                        (0.82, 0.14, 0.14, 1),
+                        on_release=_on_delete_img_tap,
+                        size_dp=36,
+                        radius=10,
+                        icon_size='19sp',
+                        border_color=(0.94, 0.74, 0.74, 1),
+                    )
+                )
+
+        def _poll_srv_preview(dt):
+            if dlg_ref['closed'] or not dlg_ref['dlg'] or not dlg_ref['dlg'].parent:
+                img_state['poll_ev'] = None
+                return False
+            if img_state['local_temp_path'] or img_state['deleted'] or not img_state['server_image']:
+                img_state['poll_ev'] = None
+                return False
+            img_state['poll_tries'] += 1
+            cached_src = self.ensure_product_image(prod_id_str, img_state['server_image'])
+            if cached_src:
+                _refresh_img_ui()
+                img_state['poll_ev'] = None
+                return False
+            if img_state['poll_tries'] >= 15:
+                img_state['poll_ev'] = None
+                return False
+            return True
+
+        _refresh_img_ui()
+        if current_image and not img_state['zoom_src']:
+            img_state['poll_ev'] = Clock.schedule_interval(_poll_srv_preview, 0.4)
+
         card_info.add_widget(box_img)
         main_box.add_widget(card_info)
 
@@ -10161,7 +11114,24 @@ class RestaurantApp(MDApp):
         scroll.add_widget(main_box)
         wrapper.add_widget(scroll)
 
+        btn_save_ref = {'btn': None}
+        self._saving_product_in_progress = False
+
+        def _close_dialog(*_):
+            _cleanup_temp_img()
+            self._saving_product_in_progress = False
+            if dlg_ref['dlg'] is not None:
+                dlg_ref['dlg'].dismiss()
+
+        def _set_save_busy(busy: bool):
+            self._saving_product_in_progress = busy
+            if btn_save_ref['btn'] is not None:
+                btn_save_ref['btn'].disabled = busy
+                btn_save_ref['btn'].opacity = 0.65 if busy else 1.0
+
         def _save_product(x):
+            if getattr(self, '_saving_product_in_progress', False):
+                return
             name_val = self.field_name.get_value().strip()
             if not name_val:
                 self.field_name.error = True
@@ -10197,72 +11167,126 @@ class RestaurantApp(MDApp):
                 fam_val = ''
 
             details_val = self.field_reference.get_value().strip()
+            _set_save_busy(True)
 
-            payload = {
-                'action': 'update' if is_edit else 'add',
-                'id': product['id'] if is_edit else None,
-                'name': name_val,
-                'barcode': product.get('barcode', '') if is_edit else '',
-                'description': product.get('description', '') if is_edit else '',
-                'notes': details_val,
-                'product_ref': str(product.get('ref') or product.get('product_ref') or '') if is_edit else '',
-                'category': fam_val,
-                'stock': float(stock_val),
-                'cost': float(FinancialEngine.quantize_money(cost_val)),
-                'price': float(FinancialEngine.quantize_money(p1)),
-                'price_semi': float(FinancialEngine.quantize_money(product.get('price_semi', 0))) if is_edit else 0.0,
-                'price_wholesale': float(FinancialEngine.quantize_money(product.get('price_wholesale', 0))) if is_edit else 0.0,
-                'image_path': current_image,
-                'user_name': self.current_user_name,
-                'unit': raw_unit if is_edit else '',
-            }
-            endpoint = '/api/update_product' if is_edit else '/api/add_product'
+            def _submit_product_payload(final_image_path: str):
+                payload = {
+                    'action': 'update' if is_edit else 'add',
+                    'id': product['id'] if is_edit else None,
+                    'name': name_val,
+                    'barcode': product.get('barcode', '') if is_edit else '',
+                    'description': product.get('description', '') if is_edit else '',
+                    'notes': details_val,
+                    'product_ref': str(product.get('ref') or product.get('product_ref') or '') if is_edit else '',
+                    'category': fam_val,
+                    'stock': float(stock_val),
+                    'cost': float(FinancialEngine.quantize_money(cost_val)),
+                    'price': float(FinancialEngine.quantize_money(p1)),
+                    'price_semi': float(FinancialEngine.quantize_money(product.get('price_semi', 0))) if is_edit else 0.0,
+                    'price_wholesale': float(FinancialEngine.quantize_money(product.get('price_wholesale', 0))) if is_edit else 0.0,
+                    'image_path': final_image_path,
+                    'user_name': self.current_user_name,
+                    'unit': raw_unit if is_edit else '',
+                }
+                endpoint = '/api/update_product' if is_edit else '/api/add_product'
 
-            def _on_ok(req, res):
-                if isinstance(res, dict) and res.get('status') == 'error':
-                    self.show_server_error_dialog('Refus du serveur', ServerProtocol.translate_server_error_fr(res.get('message', '')))
-                    return
-                if is_edit:
-                    new_p1 = float(FinancialEngine.quantize_money(p1))
-                    product['name'] = name_val
-                    product['notes'] = details_val
-                    product['category'] = fam_val
-                    product['original_price'] = new_p1
-                    if not product.get('has_promo'):
-                        product['price'] = new_p1
-                    if not has_movements:
-                        product['stock'] = float(stock_val)
-                        product['stock_store'] = float(stock_val)
-                        product['purchase_price'] = float(FinancialEngine.quantize_money(cost_val))
-                    for p_item in self.all_products:
-                        if str(p_item.get('id', '')) == str(product.get('id', '')):
-                            p_item.update(product)
-                            break
-                    try:
-                        self.cache_store.put('products', data=self.all_products)
-                    except Exception:
-                        pass
-                    self._reapply_manage_product_filters(reset_scroll=False)
-                if getattr(self, 'dialog', None):
-                    self.dialog.dismiss()
-                self.load_products()
-                self.notify('Produit enregistré avec succès', 'success')
+                def _on_ok(req, res):
+                    _set_save_busy(False)
+                    if isinstance(res, dict) and res.get('status') == 'error':
+                        self.show_server_error_dialog('Refus du serveur', ServerProtocol.translate_server_error_fr(res.get('message', '')))
+                        return
+                    if is_edit:
+                        new_p1 = float(FinancialEngine.quantize_money(p1))
+                        product['name'] = name_val
+                        product['notes'] = details_val
+                        product['category'] = fam_val
+                        product['image'] = final_image_path
+                        product['original_price'] = new_p1
+                        if not product.get('has_promo'):
+                            product['price'] = new_p1
+                        if not has_movements:
+                            product['stock'] = float(stock_val)
+                            product['stock_store'] = float(stock_val)
+                            product['purchase_price'] = float(FinancialEngine.quantize_money(cost_val))
+                        for p_item in self.all_products:
+                            if str(p_item.get('id', '')) == prod_id_str:
+                                p_item.update(product)
+                                break
+                        if not final_image_path and getattr(self, 'image_cache', None):
+                            primary_key, _ = self.image_cache.build_server_keys(
+                                self.local_server_ip,
+                                self.external_server_ip,
+                                self.active_server_ip,
+                            )
+                            self.image_cache.clean_old_versions(primary_key, prod_id_str, '')
+                            self.image_cache.clear_memory_cache()
+                        try:
+                            self.cache_store.put('products', data=self.all_products)
+                        except Exception:
+                            pass
+                        self._reapply_manage_product_filters(reset_scroll=False)
+                        self._reapply_current_product_filters(reset_scroll=False)
+                    elif isinstance(res, dict) and res.get('id') and final_image_path and img_state['local_temp_path'] and os.path.exists(img_state['local_temp_path']) and getattr(self, 'image_cache', None):
+                        try:
+                            import shutil
+                            new_pid = str(res['id'])
+                            primary_key, _ = self.image_cache.build_server_keys(
+                                self.local_server_ip,
+                                self.external_server_ip,
+                                self.active_server_ip,
+                            )
+                            cached_target = self.image_cache.get_cache_path(primary_key, new_pid, urllib.parse.quote(final_image_path))
+                            if cached_target:
+                                tmp_cache = f'{cached_target}.tmp'
+                                shutil.copyfile(img_state['local_temp_path'], tmp_cache)
+                                os.replace(tmp_cache, cached_target)
+                                self.image_cache.register_cached_path(primary_key, new_pid, final_image_path, cached_target)
+                        except Exception:
+                            pass
+                    _cleanup_temp_img()
+                    if not dlg_ref['closed'] and dlg_ref['dlg'] is not None:
+                        dlg_ref['dlg'].dismiss()
+                    self.load_products()
+                    self.notify('Produit enregistré avec succès', 'success')
 
-            def _on_fail(req, err):
-                is_biz, msg = ApiClient.extract_error_message(req, err)
-                if is_biz:
-                    self.show_server_error_dialog('Refus du serveur', msg)
-                else:
-                    self.notify(msg, 'error')
+                def _on_fail(req, err):
+                    _set_save_busy(False)
+                    is_biz, msg = ApiClient.extract_error_message(req, err)
+                    if is_biz:
+                        self.show_server_error_dialog('Refus du serveur', msg)
+                    else:
+                        self.notify(msg, 'error')
 
-            UrlRequest(
-                f'{self.api_base}{endpoint}',
-                req_body=json.dumps(payload),
-                method='POST',
-                on_success=_on_ok,
-                on_failure=_on_fail,
-                on_error=_on_fail,
-            )
+                UrlRequest(
+                    f'{self.api_base}{endpoint}',
+                    req_body=json.dumps(payload),
+                    method='POST',
+                    on_success=_on_ok,
+                    on_failure=_on_fail,
+                    on_error=_on_fail,
+                    timeout=10,
+                )
+
+            if img_state['local_temp_path'] and os.path.exists(img_state['local_temp_path']):
+                new_img_filename = f'prod_{int(time.time())}_{random.randint(1000, 9999)}.jpg'
+                self.notify("Envoi de l'image...", 'info')
+
+                def _on_img_uploaded(ok: bool, uploaded_name: str, err_msg: str):
+                    if not ok:
+                        _set_save_busy(False)
+                        self.show_server_error_dialog("Erreur d'envoi image", err_msg or "Impossible d'envoyer l'image.")
+                        return
+                    _submit_product_payload(uploaded_name)
+
+                self._upload_product_image_to_server(
+                    img_state['local_temp_path'],
+                    new_img_filename,
+                    _on_img_uploaded,
+                    product_id=prod_id_str,
+                )
+            else:
+                final_img = '' if img_state['deleted'] else img_state['server_image']
+                _submit_product_payload(final_img)
 
         def _delete_product(x):
             if not is_edit:
@@ -10279,8 +11303,15 @@ class RestaurantApp(MDApp):
                     if isinstance(s, dict) and s.get('status') == 'error':
                         self.show_server_error_dialog('Suppression refusée', ServerProtocol.translate_server_error_fr(s.get('message', '')))
                         return
-                    if getattr(self, 'dialog', None):
-                        self.dialog.dismiss()
+                    _cleanup_temp_img()
+                    if not dlg_ref['closed'] and dlg_ref['dlg'] is not None:
+                        dlg_ref['dlg'].dismiss()
+                    self.all_products = [p for p in self.all_products if str(p.get('id', '')) != prod_id_str]
+                    try:
+                        self.cache_store.put('products', data=self.all_products)
+                    except Exception:
+                        pass
+                    self._reapply_manage_product_filters(reset_scroll=False)
                     self.load_products()
                     self.notify('Produit supprimé', 'success')
 
@@ -10295,6 +11326,7 @@ class RestaurantApp(MDApp):
                     on_success=_on_del_ok,
                     on_failure=_on_del_fail,
                     on_error=_on_del_fail,
+                    timeout=10,
                 )
 
             self.del_confirm_dialog = self._ui_confirm_dialog(
@@ -10315,7 +11347,7 @@ class RestaurantApp(MDApp):
                 text_color=(0.35, 0.35, 0.4, 1),
                 size_hint_x=0.30 if is_edit else 0.35,
                 height=48,
-                on_release=lambda x: self.dialog.dismiss(),
+                on_release=_close_dialog,
             )
         )
         if is_edit:
@@ -10330,20 +11362,27 @@ class RestaurantApp(MDApp):
                     radius=12,
                 )
             )
-        btns.add_widget(
-            self._ui_card_btn(
-                'ENREGISTRER',
-                (0.0, 0.62, 0.25, 1),
-                icon='check-circle-outline',
-                size_hint_x=0.70 if is_edit else 0.65,
-                height=48,
-                elevation=1,
-                on_release=_save_product,
-            )
+        btn_save = self._ui_card_btn(
+            'ENREGISTRER',
+            (0.0, 0.62, 0.25, 1),
+            icon='check-circle-outline',
+            size_hint_x=0.70 if is_edit else 0.65,
+            height=48,
+            elevation=1,
+            on_release=_save_product,
         )
+        btn_save_ref['btn'] = btn_save
+        btns.add_widget(btn_save)
         wrapper.add_widget(btns)
 
-        self.dialog = MDDialog(
+        def _on_dialog_dismiss(*_):
+            dlg_ref['closed'] = True
+            _cleanup_temp_img()
+            self._saving_product_in_progress = False
+            if getattr(self, 'dialog', None) is dlg_ref['dlg']:
+                self.dialog = None
+
+        dlg = MDDialog(
             title='Fiche Produit' if is_edit else 'Nouveau Produit / Plat',
             type='custom',
             content_cls=wrapper,
@@ -10351,8 +11390,11 @@ class RestaurantApp(MDApp):
             size_hint=(0.96, None),
             radius=[18, 18, 18, 18],
         )
-        self._fit_dialog(self.dialog, top_pad=14, side_pad=14, bottom_pad=14)
-        self.dialog.open()
+        dlg_ref['dlg'] = dlg
+        self.dialog = dlg
+        dlg.bind(on_dismiss=_on_dialog_dismiss)
+        self._fit_dialog(dlg, top_pad=14, side_pad=14, bottom_pad=14)
+        dlg.open()
         if not is_edit:
             Clock.schedule_once(lambda x: setattr(self.field_name, 'focus', True), 0.35)
 
